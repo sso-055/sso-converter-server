@@ -54,7 +54,7 @@ from pydantic import BaseModel
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/125.0 Safari/537.36")
 MAX_MB = int(os.getenv("MAX_MB", "40"))
@@ -310,7 +310,7 @@ def root():
         "health": "/health",
         "search": ["/youtube/suggest?q=", "/youtube/search?q=",
                    "/chzzk/search?q=", "/twitch/search?q="],
-        "ai": ["/ai/transcribe-summarize", "/ai/summarize-text", "/ai/quiz", "/ai/grade"],
+        "ai": ["/ai/transcribe", "/ai/transcribe-summarize", "/ai/summarize-text", "/ai/quiz", "/ai/grade"],
     }
 
 
@@ -699,13 +699,16 @@ def _strip_json(text: str) -> dict:
 
 
 def _need_provider(provider: str) -> str:
+    """groq · gemini · both(통합). both 는 둘 중 하나만 살아 있어도 동작한다."""
     p = (provider or "groq").strip().lower()
-    if p not in ("groq", "gemini"):
-        raise HTTPException(status_code=400, detail="provider 는 groq 또는 gemini 여야 해요.")
+    if p not in ("groq", "gemini", "both"):
+        raise HTTPException(status_code=400, detail="provider 는 groq · gemini · both 중 하나여야 해요.")
     if p == "groq" and not GROQ_API_KEY:
         raise HTTPException(status_code=503, detail="서버에 GROQ_API_KEY 가 등록되지 않았어요.")
     if p == "gemini" and not GEMINI_API_KEY:
         raise HTTPException(status_code=503, detail="서버에 GEMINI_API_KEY 가 등록되지 않았어요.")
+    if p == "both" and not (GROQ_API_KEY or GEMINI_API_KEY):
+        raise HTTPException(status_code=503, detail="서버에 AI 키가 하나도 없어요.")
     return p
 
 
@@ -818,12 +821,12 @@ def gemini_audio(path: Path, mime: str, prompt: str, temperature: float = 0.2) -
         raise HTTPException(status_code=502, detail="Gemini 응답에 글이 없어요.") from exc
 
 
-def groq_transcribe(path: Path, filename: str, mime: str, language: str = "ko") -> dict:
+def groq_transcribe(path: Path, filename: str, mime: str, language: str = "ko", prompt: str = "") -> dict:
     try:
         return _post_multipart(
             "https://api.groq.com/openai/v1/audio/transcriptions",
             {"model": GROQ_WHISPER, "language": language, "response_format": "verbose_json",
-             "temperature": "0"},
+             "temperature": "0", "prompt": (prompt or "")[:800]},
             filename, path.read_bytes(), mime,
             {"Authorization": "Bearer " + GROQ_API_KEY},
         )
@@ -953,46 +956,61 @@ async def ai_transcribe_summarize(
     provider: str = Form("groq"),
     mode: str = Form("lecture"),
     context_text: str = Form(""),
+    prev_text: str = Form(""),
 ):
-    """오디오 → 받아쓰기 → 구조화 요약. 파일은 메모리에서만 다루고 저장하지 않는다."""
+    """오디오 → 받아쓰기 → 문맥 교정 → 구조화 요약.
+    provider=both 면 Groq 가 받아쓰고 Gemini 가 교정, 요약은 Groq 1차 → Gemini 보완."""
     p = _need_provider(provider)
     m = _need_mode(mode)
     data, name, ext = _read_upload(file)
     if not data:
         raise HTTPException(status_code=400, detail="녹음 파일이 비어 있어요.")
     mime = AUDIO_MIME.get(ext, file.content_type or "audio/mp4")
-    system, user_head = summary_prompt(m, context_text)
+    system, head = summary_prompt(m, context_text)
+    duration = None
 
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / ("audio" + ext)
-        path.write_bytes(data)
+    if p in ("groq", "both") and GROQ_API_KEY:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ("audio" + ext)
+            path.write_bytes(data)
+            try:
+                tr = await asyncio.to_thread(groq_transcribe, path, name, mime)
+                text = str(tr.get("text", "")).strip()
+                duration = tr.get("duration")
+            except HTTPException:
+                if p == "groq":
+                    raise
+                text = ""
+    else:
+        text = ""
 
-        if p == "groq":
-            tr = await asyncio.to_thread(groq_transcribe, path, name, mime)
-            text = str(tr.get("text", "")).strip()
-            duration = tr.get("duration")
-        else:
-            if len(data) > 16 * 1024 * 1024:
-                raise HTTPException(status_code=413,
-                                    detail="Gemini 는 16MB 까지 한 번에 보낼 수 있어요. 더 긴 녹음은 Groq 를 골라 주세요.")
-            prompt = (system + "\n\n" + user_head +
-                      "\n(위 오디오를 받아써서 그 내용으로 채워라. transcript 에는 받아쓴 글을 그대로 넣는다.)\n"
-                      "스키마에 transcript 라는 글자 항목을 하나 더 넣어라.")
-            raw = await asyncio.to_thread(gemini_audio, path, mime, prompt)
-            parsed = _strip_json(raw)
-            text = str(parsed.pop("transcript", "") or "").strip()
-            duration = None
-            summary = _norm_summary(parsed, name)
-            return JSONResponse({"ok": True, "provider": p, "mode": m, "text": text,
-                                 "duration": duration, "summary": summary,
-                                 "model": GEMINI_MODEL})
+    if not text and GEMINI_API_KEY:
+        if len(data) > 16 * 1024 * 1024:
+            raise HTTPException(status_code=413,
+                                detail="Gemini 는 16MB 까지 한 번에 보낼 수 있어요. 더 긴 녹음은 Groq 를 골라 주세요.")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ("audio" + ext)
+            path.write_bytes(data)
+            prompt = ("다음 오디오를 한국어로 받아써서 JSON 으로만 답해라. 요약하지 말고 들린 그대로. "
+                      "형식: {\"text\": \"받아쓴 글\"}"
+                      + ((" 참고 낱말: " + context_text[:600]) if context_text else ""))
+            raw = await asyncio.to_thread(gemini_audio, path, mime, prompt, 0.0)
+        try:
+            text = str(_strip_json(raw).get("text", "")).strip()
+        except HTTPException:
+            text = str(raw or "").strip()
 
     if not text:
         raise HTTPException(status_code=422, detail="받아쓴 내용이 비어 있어요. 녹음이 너무 짧거나 소리가 작았을 수 있어요.")
-    raw = await asyncio.to_thread(groq_chat, system, user_head + text)
-    summary = _norm_summary(_strip_json(raw), name)
-    return JSONResponse({"ok": True, "provider": p, "mode": m, "text": text,
-                         "duration": duration, "summary": summary, "model": GROQ_MODEL})
+
+    raw_text = text
+    fix_provider = "gemini" if p == "both" else p
+    text = await asyncio.to_thread(correct_transcript, fix_provider, text, prev_text, context_text)
+    summary, meta = await asyncio.to_thread(summarize_pipeline, p, system, head, text, name)
+    return JSONResponse({"ok": True, "provider": p, "mode": m, "text": text, "raw_text": raw_text,
+                         "corrected": text != raw_text, "duration": duration, "summary": summary,
+                         "model": (meta["models"] or [""])[-1], "models": meta["models"],
+                         "steps": meta["steps"]})
 
 
 class SummarizeIn(BaseModel):
@@ -1002,80 +1020,159 @@ class SummarizeIn(BaseModel):
     context_text: str = ""
 
 
-@app.post("/ai/summarize-text")
-async def ai_summarize_text(body: SummarizeIn):
-    """녹음 없이 속기·붙여넣기 텍스트만으로 같은 모양의 요약."""
-    p = _need_provider(body.provider)
-    m = _need_mode(body.mode)
-    text = (body.text or "").strip()
-    if not text:
-        raise HTTPException(status_code=400, detail="요약할 텍스트가 비어 있어요.")
-    if len(text) > 60000:
-        text = text[:60000]
-    system, head = summary_prompt(m, body.context_text)
-    if p == "groq":
-        raw = await asyncio.to_thread(groq_chat, system, head + text)
-        model = GROQ_MODEL
-    else:
-        prompt = (system + "\n\n" + head + text +
-                  "\n(위 글을 정리해 스키마대로 JSON 만 출력해라. transcript 항목은 넣지 않는다.)")
-        raw = await asyncio.to_thread(gemini_chat, system, prompt)
-        model = GEMINI_MODEL
-    return JSONResponse({"ok": True, "provider": p, "mode": m, "text": text,
-                         "summary": _norm_summary(_strip_json(raw)), "model": model})
-
-
-class QuizIn(BaseModel):
-    text: str = ""
-    context_text: str = ""
-    provider: str = "groq"
-    types: list[str] = ["선다형", "단답형"]
-    count: int = 5
-
-
-QUIZ_SCHEMA = """{
-  "questions": [
-    {"no": 1, "type": "선다형", "question": "문제", "options": ["보기1","보기2","보기3","보기4"],
-     "answer_index": 1, "answer": "모범답안", "keywords": ["채점 키워드"]}
-  ]
-}"""
-
-
-@app.post("/ai/quiz")
-async def ai_quiz(body: QuizIn):
-    """사용자가 고른 유형만, 고른 문항 수만큼 출제한다."""
-    p = _need_provider(body.provider)
-    text = (body.text or "").strip()
-    if not text:
-        raise HTTPException(status_code=400, detail="문제를 낼 노트 내용이 비어 있어요.")
-    types = [t for t in (body.types or []) if t in QUIZ_TYPES]
-    if not types:
-        raise HTTPException(status_code=400, detail="유형은 " + " · ".join(QUIZ_TYPES) + " 중에서 골라 주세요.")
-    count = int(body.count or 5)
-    if count < 1 or count > 20:
-        raise HTTPException(status_code=400, detail="문항 수는 1~20 사이로 정해 주세요.")
-    system = ("너는 대학 교수다. 강의 내용으로 시험 문제를 낸다. 문제는 한국어, "
-              "정답이 하나로 분명하게, 노트에 없는 내용은 내지 않는다. 반드시 JSON 만 출력한다.")
+def _correct_prompt(raw: str, prev_text: str, context_text: str) -> tuple[str, str]:
+    system = ("너는 한국어 받아쓰기 교정기다. 발음이 비슷해 잘못 인식된 단어, 전공·전문 용어, "
+              "문맥상 어색한 단어를 바로잡는다. 내용을 더하거나 줄이거나 요약하지 않고, 들린 문장만 깔끔하게 고친다. "
+              "확신이 없으면 그대로 둔다. 반드시 JSON 만 출력한다.")
     user = (
-        f"아래 강의 노트로 모의시험 {count}문항을 내라.\n"
-        f"유형은 반드시 이 안에서만, 골고루: {', '.join(types)}\n"
-        f"스키마: {QUIZ_SCHEMA}\n"
-        "규칙: 선다형은 options 4개와 answer_index(1부터), 나머지 유형은 options 를 빈 배열로. "
-        "answer 에는 모범답안(서술형·논술형은 3~6문장), keywords 에는 채점 때 볼 핵심 키워드 2~5개. "
-        "no 는 1부터 차례대로.\n\n"
-        + (f"[참고 자료]\n{(body.context_text or '')[:10000]}\n\n" if body.context_text else "")
-        + "[강의 노트]\n" + text[:45000]
+        "아래 받아쓴 글을 교정해 JSON 으로만 답해라. 형식: {\"text\": \"교정한 글\"}\n\n"
+        + (("[앞 문장 문맥]\n" + prev_text[-1200:] + "\n\n") if prev_text else "")
+        + (("[사전 자료·키워드]\n" + context_text[:1600] + "\n\n") if context_text else "")
+        + "[받아쓴 글]\n" + raw[:4000]
     )
-    if p == "groq":
-        raw = await asyncio.to_thread(groq_chat, system, user, True, 0.5)
-        model = GROQ_MODEL
-    else:
-        raw = await asyncio.to_thread(gemini_chat, system, user, 0.5)
-        model = GEMINI_MODEL
-    parsed = _strip_json(raw)
+    return system, user
+
+
+def correct_transcript(provider: str, raw: str, prev_text: str = "", context_text: str = "") -> str:
+    """받아쓰기 결과를 LLM 으로 문맥 교정. 실패하면 원문 그대로 돌려준다(자막이 끊기지 않게)."""
+    raw = (raw or "").strip()
+    if not raw or len(raw) < 4:
+        return raw
+    system, user = _correct_prompt(raw, prev_text or "", context_text or "")
+    if provider == "both":
+        for prov in ("gemini", "groq"):
+            if (prov == "gemini" and GEMINI_API_KEY) or (prov == "groq" and GROQ_API_KEY):
+                fixed = correct_transcript(prov, raw, prev_text, context_text)
+                if fixed != raw:
+                    return fixed
+        return raw
+    try:
+        if provider == "gemini" and GEMINI_API_KEY:
+            out = gemini_chat(system, user, 0.1)
+        elif GROQ_API_KEY:
+            out = groq_chat(system, user, True, 0.1)
+        else:
+            return raw
+        fixed = str(_strip_json(out).get("text", "")).strip()
+    except Exception:
+        return raw
+    if not fixed:
+        return raw
+    a, b = len(raw), len(fixed)
+    if b < a * 0.5 or b > a * 1.8:          # 너무 달라지면 요약·창작으로 보고 원문 유지
+        return raw
+    return fixed
+
+
+@app.post("/ai/transcribe")
+async def ai_transcribe(
+    file: UploadFile = File(...),
+    provider: str = Form("groq"),
+    context_text: str = Form(""),
+    prev_text: str = Form(""),
+):
+    """짧은 오디오 조각 하나만 빠르게 받아쓰기 — 실시간 자막의 4~5초 정밀 교정용.
+    요약·문제 출제 없이 글자만 돌려주므로 가볍다."""
+    p = _need_provider(provider)
+    data, name, ext = _read_upload(file)
+    if not data:
+        raise HTTPException(status_code=400, detail="오디오가 비어 있어요.")
+    mime = AUDIO_MIME.get(ext, file.content_type or "audio/mp4")
+
+    if p in ("groq", "both") and GROQ_API_KEY:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ("chunk" + ext)
+            path.write_bytes(data)
+            tr = await asyncio.to_thread(groq_transcribe, path, name, mime, "ko", context_text or "")
+        text = str(tr.get("text", "")).strip()
+        fixed = await asyncio.to_thread(correct_transcript, "gemini" if p == "both" else p,
+                                        text, prev_text, context_text)
+        return JSONResponse({"ok": True, "provider": p, "text": fixed, "raw_text": text,
+                             "corrected": fixed != text, "model": GROQ_WHISPER,
+                             "duration": tr.get("duration")})
+
+    if len(data) > 12 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="자막 조각은 12MB 까지예요.")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / ("chunk" + ext)
+        path.write_bytes(data)
+        prompt = ("다음 오디오를 한국어로 받아써서 글자만 JSON 으로 돌려줘라. 요약하지 말고 들린 그대로. "
+                  "형식: {\"text\": \"받아쓴 글\"}."
+                  + ((" 앞 문맥: " + prev_text[-600:]) if prev_text else "")
+                  + ((" 참고 낱말: " + context_text[:600]) if context_text else ""))
+        raw = await asyncio.to_thread(gemini_audio, path, mime, prompt, 0.0)
+    try:
+        text = str(_strip_json(raw).get("text", "")).strip()
+    except HTTPException:
+        text = str(raw or "").strip()
+    fixed = await asyncio.to_thread(correct_transcript, p, text, prev_text, context_text)
+    return JSONResponse({"ok": True, "provider": p, "text": fixed, "raw_text": text,
+                         "corrected": fixed != text, "model": GEMINI_MODEL})
+
+
+def _norm_provider_models(p: str) -> list[str]:
+    out = []
+    if p in ("groq", "both") and GROQ_API_KEY:
+        out.append(GROQ_MODEL)
+    if p in ("gemini", "both") and GEMINI_API_KEY:
+        out.append(GEMINI_MODEL)
+    return out
+
+
+def _gemini_refine_summary(system: str, user_text: str, first: dict) -> dict:
+    """1차(Groq) 요약을 Gemini 가 원문과 대조해 빠진 디테일을 보완한다."""
+    sys2 = ("너는 요약 감수자다. 원문과 1차 요약을 함께 보고, 1차 요약에서 빠졌거나 어색한 핵심·디테일을 "
+            "보완해 최종 요약을 만든다. 원문에 없는 내용은 절대 만들지 않는다. 반드시 JSON 만 출력한다.")
+    usr2 = (
+        "아래 스키마 그대로, 원문을 반영한 최종 요약을 JSON 으로만 답해라.\n"
+        f"스키마: {SUMMARY_SCHEMA}\n\n"
+        "[원문]\n" + user_text[:30000] + "\n\n"
+        "[1차 요약]\n" + json.dumps(first, ensure_ascii=False)[:8000]
+    )
+    out = gemini_chat(sys2, usr2, 0.2)
+    return _norm_summary(_strip_json(out))
+
+
+def summarize_pipeline(p: str, system: str, head: str, text: str, name: str) -> tuple[dict, dict]:
+    """(요약, meta) — both 는 Groq 1차 → Gemini 보완, 한쪽이 죽으면 살아 있는 쪽으로 폴백."""
+    meta = {"provider": p, "models": [], "steps": []}
+    first = None
+    if p in ("groq", "both") and GROQ_API_KEY:
+        try:
+            raw = groq_chat(system, head + text)
+            first = _norm_summary(_strip_json(raw), name)
+            meta["models"].append(GROQ_MODEL)
+            meta["steps"].append("groq:1차 요약")
+        except HTTPException:
+            if p == "groq":
+                raise
+            meta["steps"].append("groq 실패 → gemini")
+    if p == "gemini" or (p == "both" and first is None):
+        if not GEMINI_API_KEY:
+            raise HTTPException(status_code=503, detail="서버에 GEMINI_API_KEY 가 등록되지 않았어요.")
+        prompt = (system + "\n\n" + head + text + "\n(위 글을 정리해 스키마대로 JSON 만 출력해라.)")
+        raw = gemini_chat(system, prompt)
+        meta["models"].append(GEMINI_MODEL)
+        meta["steps"].append("gemini:요약")
+        return _norm_summary(_strip_json(raw), name), meta
+    if p == "both" and first is not None:
+        if GEMINI_API_KEY:
+            try:
+                refined = _gemini_refine_summary(system, head + text, first)
+                meta["models"].append(GEMINI_MODEL)
+                meta["steps"].append("gemini:보완")
+                if refined and (refined.get("overview") or refined.get("key_points")):
+                    return refined, meta
+            except HTTPException:
+                meta["steps"].append("gemini 보완 실패 → groq 결과")
+        return first, meta
+    return first, meta
+
+
+def _parse_questions(parsed, types: list[str], count: int) -> list[dict]:
     qs = parsed.get("questions") if isinstance(parsed, dict) else None
     if not isinstance(qs, list) or not qs:
-        raise HTTPException(status_code=502, detail="문제를 만들지 못했어요. 다시 시도해 주세요.")
+        return []
     out = []
     for i, q in enumerate(qs[:count], 1):
         if not isinstance(q, dict):
@@ -1100,10 +1197,116 @@ async def ai_quiz(body: QuizIn):
             "answer": str(q.get("answer", "")).strip(),
             "keywords": [str(k).strip() for k in (q.get("keywords") or []) if str(k).strip()][:8],
         })
-    out = [q for q in out if q["question"]]
-    if not out:
+    return [q for q in out if q["question"]]
+
+
+def quiz_pipeline(p: str, system: str, user: str, types: list[str], count: int,
+                  text: str, context_text: str) -> tuple[list[dict], dict]:
+    """문제 출제 — both 는 Groq 초안 → Gemini 보완(중복·오류·유형 균형)."""
+    meta = {"provider": p, "models": [], "steps": []}
+    raw = None
+    if p in ("groq", "both") and GROQ_API_KEY:
+        try:
+            raw = groq_chat(system, user, True, 0.5)
+            meta["models"].append(GROQ_MODEL)
+            meta["steps"].append("groq:초안 문제")
+        except HTTPException:
+            if p == "groq":
+                raise
+            meta["steps"].append("groq 실패 → gemini")
+    if p == "gemini" or (p == "both" and raw is None):
+        raw = gemini_chat(system, user, 0.5)
+        meta["models"].append(GEMINI_MODEL)
+        meta["steps"].append("gemini:문제")
+        return _parse_questions(_strip_json(raw), types, count), meta
+
+    draft = _parse_questions(_strip_json(raw), types, count)
+    if p == "both" and GEMINI_API_KEY and draft:
+        try:
+            sys2 = ("너는 시험 출제 감수자다. 초안 문제에서 중복·오류·너무 쉬운 문제를 고치고, "
+                    "빠진 핵심을 더해 최종 문제 세트를 만든다. 원문에 없는 내용은 내지 않는다. JSON 만 출력한다.")
+            usr2 = (
+                f"아래 강의 노트와 초안 문제로 최종 {count}문항을 만들어 JSON 으로만 답해라.\n"
+                f"유형은 이 안에서만: {', '.join(types)}\n"
+                f"스키마: {QUIZ_SCHEMA}\n\n"
+                "[강의 노트]\n" + text[:30000] + "\n\n"
+                + (("[참고 자료]\n" + context_text[:8000] + "\n\n") if context_text else "")
+                + "[초안 문제]\n" + json.dumps(draft, ensure_ascii=False)[:9000]
+            )
+            out = gemini_chat(sys2, usr2, 0.4)
+            final = _parse_questions(_strip_json(out), types, count)
+            meta["models"].append(GEMINI_MODEL)
+            meta["steps"].append("gemini:보완")
+            if final:
+                return final, meta
+        except HTTPException:
+            meta["steps"].append("gemini 보완 실패 → groq 초안")
+    return draft, meta
+
+
+@app.post("/ai/summarize-text")
+async def ai_summarize_text(body: SummarizeIn):
+    """녹음 없이 속기·붙여넣기 텍스트만으로 같은 모양의 요약. provider=both 면 Groq → Gemini 보완."""
+    p = _need_provider(body.provider)
+    m = _need_mode(body.mode)
+    text = (body.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="요약할 텍스트가 비어 있어요.")
+    if len(text) > 60000:
+        text = text[:60000]
+    system, head = summary_prompt(m, body.context_text)
+    summary, meta = await asyncio.to_thread(summarize_pipeline, p, system, head, text, "")
+    return JSONResponse({"ok": True, "provider": p, "mode": m, "text": text,
+                         "summary": summary, "model": (meta["models"] or [""])[-1],
+                         "models": meta["models"], "steps": meta["steps"]})
+
+
+class QuizIn(BaseModel):
+    text: str = ""
+    context_text: str = ""
+    provider: str = "groq"
+    types: list[str] = ["선다형", "단답형"]
+    count: int = 5
+
+
+QUIZ_SCHEMA = """{
+  "questions": [
+    {"no": 1, "type": "선다형", "question": "문제", "options": ["보기1","보기2","보기3","보기4"],
+     "answer_index": 1, "answer": "모범답안", "keywords": ["채점 키워드"]}
+  ]
+}"""
+
+
+@app.post("/ai/quiz")
+async def ai_quiz(body: QuizIn):
+    """사용자가 고른 유형만, 고른 문항 수만큼 출제한다. provider=both 면 Groq 초안 → Gemini 보완."""
+    p = _need_provider(body.provider)
+    text = (body.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="문제를 낼 노트 내용이 비어 있어요.")
+    types = [t for t in (body.types or []) if t in QUIZ_TYPES]
+    if not types:
+        raise HTTPException(status_code=400, detail="유형은 " + " · ".join(QUIZ_TYPES) + " 중에서 골라 주세요.")
+    count = int(body.count or 5)
+    if count < 1 or count > 20:
+        raise HTTPException(status_code=400, detail="문항 수는 1~20 사이로 정해 주세요.")
+    system = ("너는 대학 교수다. 강의 내용으로 시험 문제를 낸다. 문제는 한국어, "
+              "정답이 하나로 분명하게, 노트에 없는 내용은 내지 않는다. 반드시 JSON 만 출력한다.")
+    user = (
+        f"아래 강의 노트로 모의시험 {count}문항을 내라.\n"
+        f"유형은 반드시 이 안에서만, 골고루: {', '.join(types)}\n"
+        f"스키마: {QUIZ_SCHEMA}\n"
+        "규칙: 선다형은 options 4개와 answer_index(1부터), 나머지 유형은 options 를 빈 배열로. "
+        "answer 에는 모범답안(서술형·논술형은 3~6문장), keywords 에는 채점 때 볼 핵심 키워드 2~5개. "
+        "no 는 1부터 차례대로.\n\n"
+        + (f"[참고 자료]\n{(body.context_text or '')[:10000]}\n\n" if body.context_text else "")
+        + "[강의 노트]\n" + text[:45000]
+    )
+    questions, meta = await asyncio.to_thread(quiz_pipeline, p, system, user, types, count, text, body.context_text or "")
+    if not questions:
         raise HTTPException(status_code=502, detail="문제를 만들지 못했어요. 다시 시도해 주세요.")
-    return JSONResponse({"ok": True, "provider": p, "model": model, "questions": out})
+    return JSONResponse({"ok": True, "provider": p, "model": (meta["models"] or [""])[-1],
+                         "models": meta["models"], "steps": meta["steps"], "questions": questions})
 
 
 class GradeIn(BaseModel):
