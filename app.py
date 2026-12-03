@@ -54,7 +54,7 @@ from pydantic import BaseModel
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.3.2"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/125.0 Safari/537.36")
 MAX_MB = int(os.getenv("MAX_MB", "40"))
@@ -1070,7 +1070,12 @@ class SummarizeIn(BaseModel):
 
 def _correct_prompt(raw: str, prev_text: str, context_text: str) -> tuple[str, str]:
     system = ("너는 한국어 받아쓰기 교정기다. 발음이 비슷해 잘못 인식된 단어, 전공·전문 용어, "
-              "문맥상 어색한 단어를 바로잡는다. 내용을 더하거나 줄이거나 요약하지 않고, 들린 문장만 깔끔하게 고친다. "
+              "문맥상 어색한 단어를 바로잡는다. 특히 화자가 경상도 등 지역 사투리·억양·방언 어미"
+              "('~했나', '~카더라', '~하노', '~데이', '~댔데이' 등)를 섞어 말해서 오인식된 경우에도, "
+              "앞뒤 문맥과 사전 자료를 바탕으로 화자의 의도에 맞는 표준어로 정확히 고친다. "
+              "사투리 어미는 표준어로만 바꾸고('~하데이'→'~한다', '~카더라'→'~라고 한다', '~했나'→'~했다', "
+              "'~하노'→'~한다'), 말의 뜻이나 사실 관계는 절대 바꾸지 않는다. "
+              "내용을 더하거나 줄이거나 요약하지 않고, 들린 문장만 깔끔하게 고친다. "
               "확신이 없으면 그대로 둔다. 반드시 JSON 만 출력한다.")
     user = (
         "아래 받아쓴 글을 교정해 JSON 으로만 답해라. 형식: {\"text\": \"교정한 글\"}\n\n"
