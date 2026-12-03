@@ -1,0 +1,8 @@
+# SSO'S HUB 변환 서버 — 필요한 파이썬 패키지
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+python-multipart==0.0.20
+
+# 구형 한글(.hwp)까지 바꾸려면 아래 주석을 풀어 주세요.
+# (Dockerfile 은 자동으로 설치를 시도하고, 실패해도 나머지는 그대로 동작해요)
+# pyhwp==0.1b15
