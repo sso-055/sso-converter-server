@@ -633,6 +633,17 @@ QUIZ_TYPES = ("선다형", "단답형", "서답형", "서술형", "논술형")
 MODES = ("lecture", "meeting")
 
 
+def _post_json_retry(url: str, payload: dict, headers: dict | None = None, timeout: int | None = None):
+    """무료 플랜의 429·일시 5xx 는 1.2초 쉬고 한 번만 더 시도한다."""
+    try:
+        return _post_json(url, payload, headers, timeout)
+    except HTTPError as exc:
+        if exc.code in (429, 500, 502, 503, 504):
+            time.sleep(1.2)
+            return _post_json(url, payload, headers, timeout)
+        raise
+
+
 def _post_json(url: str, payload: dict, headers: dict | None = None, timeout: int | None = None):
     """JSON POST — 표준 라이브러리만 쓴다(서버에 새 패키지를 늘리지 않게)."""
     req = Request(
@@ -732,7 +743,7 @@ def groq_chat(system: str, user: str, json_mode: bool = True, temperature: float
         payload["response_format"] = {"type": "json_object"}
     try:
         try:
-            data = _post_json(
+            data = _post_json_retry(
                 "https://api.groq.com/openai/v1/chat/completions",
                 payload,
                 {"Authorization": "Bearer " + GROQ_API_KEY},
@@ -740,7 +751,7 @@ def groq_chat(system: str, user: str, json_mode: bool = True, temperature: float
         except HTTPError as exc:
             if json_mode and exc.code == 400:      # response_format 을 모르는 모델이면 빼고 다시
                 payload.pop("response_format", None)
-                data = _post_json(
+                data = _post_json_retry(
                     "https://api.groq.com/openai/v1/chat/completions",
                     payload,
                     {"Authorization": "Bearer " + GROQ_API_KEY},
@@ -771,7 +782,7 @@ def gemini_chat(system: str, user: str, temperature: float = 0.3) -> str:
     url = ("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s"
            % (GEMINI_MODEL, quote(GEMINI_API_KEY, safe="")))
     try:
-        data = _post_json(url, payload)
+        data = _post_json_retry(url, payload)
     except HTTPError as exc:
         detail = ""
         try:
@@ -804,7 +815,7 @@ def gemini_audio(path: Path, mime: str, prompt: str, temperature: float = 0.2) -
     url = ("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s"
            % (GEMINI_MODEL, quote(GEMINI_API_KEY, safe="")))
     try:
-        data = _post_json(url, payload)
+        data = _post_json_retry(url, payload)
     except HTTPError as exc:
         detail = ""
         try:
@@ -1163,8 +1174,8 @@ def summarize_pipeline(p: str, system: str, head: str, text: str, name: str) -> 
                 meta["steps"].append("gemini:보완")
                 if refined and (refined.get("overview") or refined.get("key_points")):
                     return refined, meta
-            except HTTPException:
-                meta["steps"].append("gemini 보완 실패 → groq 결과")
+            except HTTPException as exc:
+                meta["steps"].append("gemini 보완 실패 → groq 결과: " + str(exc.detail)[:120])
         return first, meta
     return first, meta
 
@@ -1239,8 +1250,8 @@ def quiz_pipeline(p: str, system: str, user: str, types: list[str], count: int,
             meta["steps"].append("gemini:보완")
             if final:
                 return final, meta
-        except HTTPException:
-            meta["steps"].append("gemini 보완 실패 → groq 초안")
+        except HTTPException as exc:
+            meta["steps"].append("gemini 보완 실패 → groq 초안: " + str(exc.detail)[:120])
     return draft, meta
 
 
