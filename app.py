@@ -54,7 +54,7 @@ from pydantic import BaseModel
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/125.0 Safari/537.36")
 MAX_MB = int(os.getenv("MAX_MB", "40"))
@@ -324,7 +324,8 @@ def health():
         "max_mb": MAX_MB,
         "timeout": TIMEOUT,
         "ai": {"groq": bool(GROQ_API_KEY), "gemini": bool(GEMINI_API_KEY),
-               "groq_model": GROQ_MODEL, "gemini_model": GEMINI_MODEL},
+               "groq_model": GROQ_MODEL, "groq_chain": GROQ_CHAT_MODELS,
+               "groq_light": GROQ_LIGHT_MODELS, "gemini_model": GEMINI_MODEL},
     }
 
 
@@ -624,6 +625,13 @@ async def twitch_search(q: str = Query(""), limit: int = Query(8, ge=1, le=20)):
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+# TPM(분당 토큰) 한도가 작은 모델이 있어, 실패하면 다음 모델로 자동으로 넘어간다
+GROQ_CHAT_MODELS = [m.strip() for m in os.getenv(
+    "GROQ_MODEL_CHAIN",
+    "openai/gpt-oss-120b,openai/gpt-oss-20b,qwen/qwen3.8-27b,allam-2-7b").split(",") if m.strip()]
+# 실시간 자막 교정용 — 짧고 빠른 모델만
+GROQ_LIGHT_MODELS = [m.strip() for m in os.getenv(
+    "GROQ_LIGHT_CHAIN", "openai/gpt-oss-20b,allam-2-7b").split(",") if m.strip()]
 GROQ_WHISPER = os.getenv("GROQ_WHISPER", "whisper-large-v3")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 AI_MAX_MB = int(os.getenv("AI_MAX_MB", "24"))
@@ -730,9 +738,25 @@ def _need_mode(mode: str) -> str:
     return m
 
 
-def groq_chat(system: str, user: str, json_mode: bool = True, temperature: float = 0.3) -> str:
+def _friendly_ai_error(raw: str, code: int = 0) -> str:
+    """영어 JSON 오류를 사용자에게 그대로 보여 주지 않는다."""
+    low = (raw or "").lower()
+    if code == 429 or "rate limit" in low or "rate_limit" in low or "tokens per minute" in low:
+        return "AI가 잠시 붐비네요(무료 한도). 30초쯤 뒤에 다시 시도해 주세요."
+    if code == 413 or "too large" in low or "request too large" in low:
+        return "한 번에 보낸 내용이 너무 많아요. 자료를 조금 줄이거나 나눠서 해 주세요."
+    if code in (401, 403):
+        return "AI 키가 만료됐거나 권한이 없어요. 서버 환경변수를 확인해 주세요."
+    if code == 404:
+        return "이 AI 모델을 지금 쓸 수 없어요. 다른 AI를 골라 주세요."
+    if code in (500, 502, 503, 504):
+        return "AI 서버가 잠시 불안정해요. 조금 뒤 다시 시도해 주세요."
+    return "AI 요청이 실패했어요. 잠시 뒤 다시 시도해 주세요."
+
+
+def _groq_once(model: str, system: str, user: str, json_mode: bool, temperature: float) -> str:
     payload = {
-        "model": GROQ_MODEL,
+        "model": model,
         "temperature": temperature,
         "messages": [
             {"role": "system", "content": system},
@@ -744,18 +768,14 @@ def groq_chat(system: str, user: str, json_mode: bool = True, temperature: float
     try:
         try:
             data = _post_json_retry(
-                "https://api.groq.com/openai/v1/chat/completions",
-                payload,
-                {"Authorization": "Bearer " + GROQ_API_KEY},
-            )
+                "https://api.groq.com/openai/v1/chat/completions", payload,
+                {"Authorization": "Bearer " + GROQ_API_KEY})
         except HTTPError as exc:
-            if json_mode and exc.code == 400:      # response_format 을 모르는 모델이면 빼고 다시
+            if json_mode and exc.code == 400:
                 payload.pop("response_format", None)
                 data = _post_json_retry(
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    payload,
-                    {"Authorization": "Bearer " + GROQ_API_KEY},
-                )
+                    "https://api.groq.com/openai/v1/chat/completions", payload,
+                    {"Authorization": "Bearer " + GROQ_API_KEY})
             else:
                 raise
     except HTTPError as exc:
@@ -764,13 +784,30 @@ def groq_chat(system: str, user: str, json_mode: bool = True, temperature: float
             detail = exc.read().decode("utf-8", "replace")[:300]
         except Exception:
             pass
-        raise HTTPException(status_code=502, detail=f"Groq 요청이 실패했어요 ({exc.code}) {detail}") from exc
+        raise HTTPException(status_code=502, detail=_friendly_ai_error(detail, exc.code)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Groq 요청이 실패했어요: {exc}") from exc
+        raise HTTPException(status_code=502, detail=_friendly_ai_error(str(exc))) from exc
     try:
         return data["choices"][0]["message"]["content"]
     except Exception as exc:
-        raise HTTPException(status_code=502, detail="Groq 응답에 글이 없어요.") from exc
+        raise HTTPException(status_code=502, detail="AI 응답에 글이 없어요. 다시 시도해 주세요.") from exc
+
+
+def groq_chat(system: str, user: str, json_mode: bool = True, temperature: float = 0.3,
+              models: list[str] | None = None) -> str:
+    """모델 체인을 차례로 시도 — 429(TPM)·404(모델 없음)면 다음 모델로."""
+    chain = models or ([GROQ_MODEL] + [m for m in GROQ_CHAT_MODELS if m != GROQ_MODEL])
+    last = None
+    for model in chain:
+        try:
+            return _groq_once(model, system, user, json_mode, temperature)
+        except HTTPException as exc:
+            last = exc
+            msg = str(exc.detail)
+            if "붐비" in msg or "쓸 수 없" in msg or "너무 많" in msg:
+                continue                    # 다음 모델로
+            raise
+    raise last or HTTPException(status_code=502, detail="AI 요청이 실패했어요. 잠시 뒤 다시 시도해 주세요.")
 
 
 def gemini_chat(system: str, user: str, temperature: float = 0.3) -> str:
@@ -789,9 +826,9 @@ def gemini_chat(system: str, user: str, temperature: float = 0.3) -> str:
             detail = exc.read().decode("utf-8", "replace")[:300]
         except Exception:
             pass
-        raise HTTPException(status_code=502, detail=f"Gemini 요청이 실패했어요 ({exc.code}) {detail}") from exc
+        raise HTTPException(status_code=502, detail=_friendly_ai_error(detail, exc.code)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Gemini 요청이 실패했어요: {exc}") from exc
+        raise HTTPException(status_code=502, detail=_friendly_ai_error(str(exc))) from exc
     try:
         parts = data["candidates"][0]["content"]["parts"]
         return "".join(p.get("text", "") for p in parts)
@@ -822,9 +859,9 @@ def gemini_audio(path: Path, mime: str, prompt: str, temperature: float = 0.2) -
             detail = exc.read().decode("utf-8", "replace")[:300]
         except Exception:
             pass
-        raise HTTPException(status_code=502, detail=f"Gemini 요청이 실패했어요 ({exc.code}) {detail}") from exc
+        raise HTTPException(status_code=502, detail=_friendly_ai_error(detail, exc.code)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Gemini 요청이 실패했어요: {exc}") from exc
+        raise HTTPException(status_code=502, detail=_friendly_ai_error(str(exc))) from exc
     try:
         parts = data["candidates"][0]["content"]["parts"]
         return "".join(p.get("text", "") for p in parts)
@@ -867,7 +904,7 @@ SUMMARY_SCHEMA = """{
 
 def summary_prompt(mode: str, context_text: str, transcript_label: str = "") -> tuple[str, str]:
     """(system, 앞부분) — 뒤에 받아쓴 글/붙여넣은 글을 붙여서 쓴다."""
-    context = (context_text or "").strip()[:14000]
+    context = (context_text or "").strip()[:6000]
     if mode == "meeting":
         system = ("너는 회의록을 정리하는 비서다. 받아쓴 회의 내용을 한국어로 구조화해 "
                   "확정된 결정과 담당자·마감일이 분명한 할 일을 뽑아낸다. "
@@ -1039,7 +1076,7 @@ def _correct_prompt(raw: str, prev_text: str, context_text: str) -> tuple[str, s
         "아래 받아쓴 글을 교정해 JSON 으로만 답해라. 형식: {\"text\": \"교정한 글\"}\n\n"
         + (("[앞 문장 문맥]\n" + prev_text[-1200:] + "\n\n") if prev_text else "")
         + (("[사전 자료·키워드]\n" + context_text[:1600] + "\n\n") if context_text else "")
-        + "[받아쓴 글]\n" + raw[:4000]
+        + "[받아쓴 글]\n" + raw[:2500]
     )
     return system, user
 
@@ -1061,7 +1098,7 @@ def correct_transcript(provider: str, raw: str, prev_text: str = "", context_tex
         if provider == "gemini" and GEMINI_API_KEY:
             out = gemini_chat(system, user, 0.1)
         elif GROQ_API_KEY:
-            out = groq_chat(system, user, True, 0.1)
+            out = groq_chat(system, user, True, 0.1, GROQ_LIGHT_MODELS)
         else:
             return raw
         fixed = str(_strip_json(out).get("text", "")).strip()
@@ -1137,7 +1174,7 @@ def _gemini_refine_summary(system: str, user_text: str, first: dict) -> dict:
     usr2 = (
         "아래 스키마 그대로, 원문을 반영한 최종 요약을 JSON 으로만 답해라.\n"
         f"스키마: {SUMMARY_SCHEMA}\n\n"
-        "[원문]\n" + user_text[:30000] + "\n\n"
+        "[원문]\n" + user_text[:12000] + "\n\n"
         "[1차 요약]\n" + json.dumps(first, ensure_ascii=False)[:8000]
     )
     out = gemini_chat(sys2, usr2, 0.2)
@@ -1154,11 +1191,11 @@ def summarize_pipeline(p: str, system: str, head: str, text: str, name: str) -> 
             first = _norm_summary(_strip_json(raw), name)
             meta["models"].append(GROQ_MODEL)
             meta["steps"].append("groq:1차 요약")
-        except HTTPException:
-            if p == "groq":
+        except HTTPException as exc:
+            if p == "groq" and not GEMINI_API_KEY:
                 raise
-            meta["steps"].append("groq 실패 → gemini")
-    if p == "gemini" or (p == "both" and first is None):
+            meta["steps"].append("groq 실패 → gemini: " + str(exc.detail)[:80])
+    if p == "gemini" or first is None:
         if not GEMINI_API_KEY:
             raise HTTPException(status_code=503, detail="서버에 GEMINI_API_KEY 가 등록되지 않았어요.")
         prompt = (system + "\n\n" + head + text + "\n(위 글을 정리해 스키마대로 JSON 만 출력해라.)")
@@ -1221,11 +1258,13 @@ def quiz_pipeline(p: str, system: str, user: str, types: list[str], count: int,
             raw = groq_chat(system, user, True, 0.5)
             meta["models"].append(GROQ_MODEL)
             meta["steps"].append("groq:초안 문제")
-        except HTTPException:
-            if p == "groq":
+        except HTTPException as exc:
+            if p == "groq" and not GEMINI_API_KEY:
                 raise
-            meta["steps"].append("groq 실패 → gemini")
-    if p == "gemini" or (p == "both" and raw is None):
+            meta["steps"].append("groq 실패 → gemini: " + str(exc.detail)[:80])
+    if p == "gemini" or raw is None:
+        if not GEMINI_API_KEY:
+            raise HTTPException(status_code=502, detail="AI가 잠시 붐비네요. 조금 뒤 다시 시도해 주세요.")
         raw = gemini_chat(system, user, 0.5)
         meta["models"].append(GEMINI_MODEL)
         meta["steps"].append("gemini:문제")
@@ -1240,7 +1279,7 @@ def quiz_pipeline(p: str, system: str, user: str, types: list[str], count: int,
                 f"아래 강의 노트와 초안 문제로 최종 {count}문항을 만들어 JSON 으로만 답해라.\n"
                 f"유형은 이 안에서만: {', '.join(types)}\n"
                 f"스키마: {QUIZ_SCHEMA}\n\n"
-                "[강의 노트]\n" + text[:30000] + "\n\n"
+                "[강의 노트]\n" + text[:15000] + "\n\n"
                 + (("[참고 자료]\n" + context_text[:8000] + "\n\n") if context_text else "")
                 + "[초안 문제]\n" + json.dumps(draft, ensure_ascii=False)[:9000]
             )
@@ -1311,7 +1350,7 @@ async def ai_quiz(body: QuizIn):
         "answer 에는 모범답안(서술형·논술형은 3~6문장), keywords 에는 채점 때 볼 핵심 키워드 2~5개. "
         "no 는 1부터 차례대로.\n\n"
         + (f"[참고 자료]\n{(body.context_text or '')[:10000]}\n\n" if body.context_text else "")
-        + "[강의 노트]\n" + text[:45000]
+        + "[강의 노트]\n" + text[:18000]
     )
     questions, meta = await asyncio.to_thread(quiz_pipeline, p, system, user, types, count, text, body.context_text or "")
     if not questions:
