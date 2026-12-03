@@ -11,6 +11,13 @@ SSO'S HUB — 무료 문서 변환 서버
   GET  /health    {"ok": true, "libreoffice": true, "hwp": true, ...}
   POST /convert   multipart/form-data 의 `file` 하나 → application/pdf
 
+미디어 검색 (2026-12-04 추가 · SSO'S HUB 미디어 플레이어가 씀 · CORS 허용)
+  GET /youtube/suggest?q=기      유튜브 검색어 자동완성 (Google/YouTube Suggest)
+  GET /youtube/search?q=기차     유튜브 영상 검색 (id·제목·채널·썸네일·길이)
+  GET /chzzk/search?q=소녀      치지직 채널·방송·영상 검색
+  GET /twitch/search?q=asmr     트위치 채널 검색 (공개 GQL)
+  · 외부 응답은 짧게 메모리에 담아 두어(60초) 같은 검색을 다시 빠르게 돌려준다.
+
 변환 방식
   · DOCX · PPTX · XLSX · ODT · RTF · TXT → LibreOffice(soffice) → PDF  (배치 그대로)
   · HWPX → 안의 XML(hp:t)에서 글을 뽑아 PDF                    (배치는 조금 달라요)
@@ -26,21 +33,27 @@ SSO'S HUB — 무료 문서 변환 서버
 from __future__ import annotations
 
 import asyncio
+import gzip
 import html
+import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import time
 import zipfile
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
+from urllib.request import Request, urlopen
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/125.0 Safari/537.36")
 MAX_MB = int(os.getenv("MAX_MB", "40"))
 TIMEOUT = int(os.getenv("CONVERT_TIMEOUT", "180"))
 
@@ -63,6 +76,52 @@ app.add_middleware(
 
 # LibreOffice 는 한 번에 하나만 돌리는 게 안전해요 (무료 서버 메모리 · 프로필 잠금)
 _convert_lock = asyncio.Lock()
+
+# ── 바깥 검색 결과를 60초만 담아 두는 아주 작은 기억 ────────────
+_CACHE: dict[str, tuple[float, dict]] = {}
+CACHE_TTL = 60
+
+
+def cache_get(key: str):
+    hit = _CACHE.get(key)
+    if not hit:
+        return None
+    at, value = hit
+    if time.time() - at > CACHE_TTL:
+        _CACHE.pop(key, None)
+        return None
+    return value
+
+
+def cache_put(key: str, value: dict) -> dict:
+    if len(_CACHE) > 400:          # 무한히 커지지 않게 오래된 것부터 비운다
+        for k in list(_CACHE)[:200]:
+            _CACHE.pop(k, None)
+    _CACHE[key] = (time.time(), value)
+    return value
+
+
+def fetch_text(url: str, timeout: int = 8, headers: dict | None = None) -> str:
+    """바깥 페이지를 UTF-8 글자로. gzip 으로 와도 풀어서 돌려준다."""
+    req = Request(url, headers={
+        "User-Agent": UA,
+        "Accept-Language": "ko-KR,ko;q=0.9,en;q=0.6",
+        "Accept": "*/*",
+        **(headers or {}),
+    })
+    with urlopen(req, timeout=timeout) as res:
+        raw = res.read()
+        if res.headers.get("Content-Encoding") == "gzip":
+            raw = gzip.decompress(raw)
+        charset = res.headers.get_content_charset() or "utf-8"
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return raw.decode(charset, "replace")
+
+
+def fetch_json(url: str, timeout: int = 8, headers: dict | None = None):
+    return json.loads(fetch_text(url, timeout, headers))
 
 
 def find_soffice() -> str | None:
@@ -246,6 +305,8 @@ def root():
         "version": APP_VERSION,
         "convert": "POST /convert (multipart `file`)",
         "health": "/health",
+        "search": ["/youtube/suggest?q=", "/youtube/search?q=",
+                   "/chzzk/search?q=", "/twitch/search?q="],
     }
 
 
@@ -301,6 +362,245 @@ async def convert(file: UploadFile = File(...)):
             "Cache-Control": "no-store",
         },
     )
+
+
+# =========================================================
+# 미디어 검색 — 유튜브 · 치지직 · 트위치 공개 검색을 대신 불러 준다
+# =========================================================
+
+
+def yt_suggest_sync(q: str) -> list[str]:
+    """Google/YouTube Suggest(JSONP) → 추천 검색어 목록"""
+    url = ("https://suggestqueries.google.com/complete/search?client=youtube&ds=yt"
+           "&hl=ko&ie=UTF-8&oe=UTF-8&q=" + quote(q))
+    text = fetch_text(url, timeout=6)
+    start, end = text.find("["), text.rfind("]")
+    if start < 0 or end < start:
+        return []
+    data = json.loads(text[start:end + 1])
+    out: list[str] = []
+    if len(data) > 1 and isinstance(data[1], list):
+        for row in data[1]:
+            word = row[0] if isinstance(row, list) and row else (row if isinstance(row, str) else "")
+            word = html.unescape(str(word)).strip()
+            if word and word not in out:
+                out.append(word)
+    return out[:10]
+
+
+def _walk(node, key: str):
+    """ytInitialData 안에서 videoRenderer 를 전부 찾아낸다."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k == key and isinstance(v, dict):
+                yield v
+            else:
+                yield from _walk(v, key)
+    elif isinstance(node, list):
+        for v in node:
+            yield from _walk(v, key)
+
+
+def yt_search_sync(q: str, limit: int) -> list[dict]:
+    """유튜브 검색 페이지의 ytInitialData 를 읽어 영상 목록으로"""
+    url = "https://www.youtube.com/results?hl=ko&search_query=" + quote(q)
+    page = fetch_text(url, timeout=9)
+    m = re.search(r"var\s+ytInitialData\s*=\s*(\{.*?\});</script>", page, re.S)
+    if not m:
+        m = re.search(r"ytInitialData\s*=\s*(\{.*?\});", page, re.S)
+    if not m:
+        return []
+    data = json.loads(m.group(1))
+    out: list[dict] = []
+    seen: set[str] = set()
+    for v in _walk(data, "videoRenderer"):
+        vid = v.get("videoId") or ""
+        if not vid or vid in seen:
+            continue
+        title = ""
+        tr = v.get("title") or {}
+        if isinstance(tr.get("runs"), list) and tr["runs"]:
+            title = tr["runs"][0].get("text", "")
+        elif tr.get("simpleText"):
+            title = tr["simpleText"]
+        channel = ""
+        owner = v.get("ownerText") or v.get("longBylineText") or {}
+        if isinstance(owner.get("runs"), list) and owner["runs"]:
+            channel = owner["runs"][0].get("text", "")
+        dur = (v.get("lengthText") or {}).get("simpleText", "")
+        thumbs = (((v.get("thumbnail") or {}).get("thumbnails")) or [])
+        thumb = thumbs[-1].get("url", "") if thumbs else ""
+        if thumb.startswith("//"):
+            thumb = "https:" + thumb
+        seen.add(vid)
+        out.append({
+            "id": vid, "title": html.unescape(title), "channel": html.unescape(channel),
+            "thumbnail": thumb, "duration": dur,
+            "url": "https://www.youtube.com/watch?v=" + vid,
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
+def chzzk_search_sync(q: str, limit: int) -> list[dict]:
+    """치지직 공개 검색 — 채널 · 라이브 · 영상을 한 목록으로"""
+    out: list[dict] = []
+    seen: set[str] = set()
+    base = "https://api.chzzk.naver.com/service/v1/search/"
+    qs = "?keyword=" + quote(q) + "&offset=0&size=" + str(max(1, limit))
+
+    try:
+        data = fetch_json(base + "channels" + qs, timeout=7)
+        for row in (data.get("content") or {}).get("data") or []:
+            ch = row.get("channel") or {}
+            cid = ch.get("channelId") or ""
+            if not cid or cid in seen:
+                continue
+            seen.add(cid)
+            out.append({
+                "type": "channel", "id": cid,
+                "title": ch.get("channelName") or "",
+                "sub": "팔로워 " + f"{int(ch.get('followerCount') or 0):,}" if ch.get("followerCount") else "채널",
+                "thumbnail": ch.get("channelImageUrl") or "",
+                "url": "https://chzzk.naver.com/" + cid,
+            })
+    except Exception:
+        pass
+
+    try:
+        data = fetch_json(base + "lives" + qs, timeout=7)
+        for row in (data.get("content") or {}).get("data") or []:
+            lv = row.get("live") or {}
+            cid = lv.get("channelId") or ""
+            if not cid:
+                continue
+            out.insert(0, {
+                "type": "live", "id": cid,
+                "title": lv.get("liveTitle") or "",
+                "sub": "LIVE · " + (lv.get("channelName") or "") if lv.get("channelName") else "LIVE",
+                "thumbnail": (lv.get("liveImageUrl") or "").replace("{type}", "480"),
+                "url": "https://chzzk.naver.com/live/" + cid,
+            })
+    except Exception:
+        pass
+
+    if len(out) < limit:
+        try:
+            data = fetch_json(base + "videos" + qs, timeout=7)
+            for row in (data.get("content") or {}).get("data") or []:
+                vd = row.get("video") or {}
+                no = vd.get("videoNo")
+                if not no:
+                    continue
+                out.append({
+                    "type": "video", "id": str(no),
+                    "title": vd.get("videoTitle") or "",
+                    "sub": (vd.get("channel") or {}).get("channelName") or "영상",
+                    "thumbnail": (vd.get("thumbnailImageUrl") or "").replace("{type}", "480"),
+                    "url": "https://chzzk.naver.com/video/" + str(no),
+                })
+        except Exception:
+            pass
+
+    return out[:limit]
+
+
+TWITCH_GQL = "https://gql.twitch.tv/gql"
+TWITCH_CLIENT = "kimne78kx3ncx6brgo4mv6wki5h1ko"   # 트위치 웹이 공개로 쓰는 클라이언트 ID
+TWITCH_Q = ("query Search($q: String!){ searchFor(userQuery:$q, platform:\"web\", target:null)"
+            "{ channels { items { ... on User { login displayName stream { viewersCount game { name } } } } } } }")
+
+
+def twitch_search_sync(q: str, limit: int) -> list[dict]:
+    body = json.dumps({"query": TWITCH_Q, "variables": {"q": q}}).encode("utf-8")
+    req = Request(TWITCH_GQL, data=body, headers={
+        "Client-ID": TWITCH_CLIENT, "Content-Type": "application/json", "User-Agent": UA,
+    })
+    with urlopen(req, timeout=8) as res:
+        data = json.loads(res.read().decode("utf-8", "replace"))
+    items = (((data.get("data") or {}).get("searchFor") or {}).get("channels") or {}).get("items") or []
+    out: list[dict] = []
+    for u in items:
+        login = u.get("login") or ""
+        if not login:
+            continue
+        st = u.get("stream") or None
+        out.append({
+            "id": login, "title": u.get("displayName") or login,
+            "live": bool(st),
+            "sub": (("LIVE · " + f"{int(st.get('viewersCount') or 0):,}" + "명") if st else "오프라인"),
+            "game": ((st or {}).get("game") or {}).get("name") or "",
+            "thumbnail": ("https://static-cdn.jtvnw.net/previews-ttv/live_user_" + login + "-320x180.jpg") if st else "",
+            "url": "https://www.twitch.tv/" + login,
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _need_q(q: str) -> str:
+    q = (q or "").strip()
+    if not q:
+        raise HTTPException(status_code=400, detail="검색어(q)를 넣어 주세요.")
+    return q[:80]
+
+
+@app.get("/youtube/suggest")
+async def youtube_suggest(q: str = Query("")):
+    word = _need_q(q)
+    key = "yts:" + word
+    hit = cache_get(key)
+    if hit is None:
+        try:
+            hit = {"ok": True, "q": word,
+                   "items": await asyncio.to_thread(yt_suggest_sync, word)}
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"유튜브 자동완성을 불러오지 못했어요: {exc}") from exc
+        cache_put(key, hit)
+    return hit
+
+
+@app.get("/youtube/search")
+async def youtube_search(q: str = Query(""), limit: int = Query(8, ge=1, le=20)):
+    word = _need_q(q)
+    key = f"yty:{word}:{limit}"
+    hit = cache_get(key)
+    if hit is None:
+        try:
+            items = await asyncio.to_thread(yt_search_sync, word, limit)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"유튜브 검색에 실패했어요: {exc}") from exc
+        hit = cache_put(key, {"ok": True, "q": word, "items": items})
+    return hit
+
+
+@app.get("/chzzk/search")
+async def chzzk_search(q: str = Query(""), limit: int = Query(8, ge=1, le=20)):
+    word = _need_q(q)
+    key = f"cz:{word}:{limit}"
+    hit = cache_get(key)
+    if hit is None:
+        try:
+            items = await asyncio.to_thread(chzzk_search_sync, word, limit)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"치지직 검색에 실패했어요: {exc}") from exc
+        hit = cache_put(key, {"ok": True, "q": word, "items": items})
+    return hit
+
+
+@app.get("/twitch/search")
+async def twitch_search(q: str = Query(""), limit: int = Query(8, ge=1, le=20)):
+    word = _need_q(q)
+    key = f"tw:{word}:{limit}"
+    hit = cache_get(key)
+    if hit is None:
+        try:
+            items = await asyncio.to_thread(twitch_search_sync, word, limit)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"트위치 검색에 실패했어요: {exc}") from exc
+        hit = cache_put(key, {"ok": True, "q": word, "items": items})
+    return hit
 
 
 @app.exception_handler(HTTPException)
