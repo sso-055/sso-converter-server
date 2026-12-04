@@ -54,7 +54,7 @@ from pydantic import BaseModel
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 
-APP_VERSION = "1.3.2"
+APP_VERSION = "1.3.3"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/125.0 Safari/537.36")
 MAX_MB = int(os.getenv("MAX_MB", "40"))
@@ -396,7 +396,7 @@ def yt_suggest_sync(q: str) -> list[str]:
 
 
 def _walk(node, key: str):
-    """ytInitialData 안에서 videoRenderer 를 전부 찾아낸다."""
+    """응답 JSON 안에서 이름이 key 인 덩어리를 전부 찾아낸다."""
     if isinstance(node, dict):
         for k, v in node.items():
             if k == key and isinstance(v, dict):
@@ -408,46 +408,158 @@ def _walk(node, key: str):
             yield from _walk(v, key)
 
 
-def yt_search_sync(q: str, limit: int) -> list[dict]:
-    """유튜브 검색 페이지의 ytInitialData 를 읽어 영상 목록으로"""
-    url = "https://www.youtube.com/results?hl=ko&search_query=" + quote(q)
-    page = fetch_text(url, timeout=9)
-    m = re.search(r"var\s+ytInitialData\s*=\s*(\{.*?\});</script>", page, re.S)
-    if not m:
-        m = re.search(r"ytInitialData\s*=\s*(\{.*?\});", page, re.S)
-    if not m:
-        return []
-    data = json.loads(m.group(1))
+# ── 유튜브 검색 ──────────────────────────────────────────────
+#  2026-12-04 고침: 예전에는 https://www.youtube.com/results HTML 을 긁었다.
+#  그런데 데이터센터 IP(Render)에서 그 주소를 열면 유튜브가 302 로
+#  google.com/sorry(로봇 확인)로 튕기고, 그 화면이 다시 원래 주소로 되돌려
+#  보내서 urllib 이 "HTTP Error 302 ... infinite loop" 로 죽었다. (유튜브
+#  자동완성은 suggestqueries.google.com 이라 멀쩡했고, 검색만 실패했다.)
+#  그래서 유튜브 웹 스스로 쓰는 JSON 검색 API(InnerTube)를 직접 부른다.
+#  쿠키·로그인·추가 패키지(yt-dlp 등) 없이 표준 라이브러리만 쓴다.
+#  /youtube/suggest 의 추천검색어 경로는 그대로 둔다.
+YT_IT_URL = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"
+YT_IT_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"   # 유튜브 웹이 공개로 쓰는 키
+YT_VIDEO_ONLY = "EgIQAQ%3D%3D"                            # 검색 필터: 동영상만
+YT_CLIENTS = (
+    {"clientName": "WEB", "clientVersion": "2.20261201.00.00", "hl": "ko", "gl": "KR"},
+    {"clientName": "WEB", "clientVersion": "2.20241204.01.00", "hl": "ko", "gl": "KR"},
+)
+
+
+def _yt_item(vid: str, title: str, channel: str, dur: str, thumb: str) -> dict:
+    if thumb.startswith("//"):
+        thumb = "https:" + thumb
+    return {
+        "id": vid, "title": html.unescape(title or "").strip(),
+        "channel": html.unescape(channel or "").strip(),
+        "thumbnail": thumb or "", "duration": dur or "",
+        "url": "https://www.youtube.com/watch?v=" + vid,
+    }
+
+
+def _yt_from_renderer(v: dict) -> dict | None:
+    """videoRenderer 한 덩어리 → 목록 항목"""
+    vid = v.get("videoId") or ""
+    if not vid:
+        return None
+    tr = v.get("title") or {}
+    title = ""
+    if isinstance(tr.get("runs"), list) and tr["runs"]:
+        title = tr["runs"][0].get("text", "")
+    elif tr.get("simpleText"):
+        title = tr["simpleText"]
+    owner = v.get("ownerText") or v.get("longBylineText") or {}
+    channel = ""
+    if isinstance(owner.get("runs"), list) and owner["runs"]:
+        channel = owner["runs"][0].get("text", "")
+    dur = (v.get("lengthText") or {}).get("simpleText", "")
+    thumbs = (((v.get("thumbnail") or {}).get("thumbnails")) or [])
+    thumb = thumbs[-1].get("url", "") if thumbs else ""
+    return _yt_item(vid, title, channel, dur, thumb)
+
+
+def _yt_from_lockup(v: dict) -> dict | None:
+    """lockupViewModel 한 덩어리 → 목록 항목 (유튜브가 새로 쓰는 카드 모양)"""
+    vid = (v.get("contentId") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
+        return None
+    kind = v.get("contentType") or ""
+    if kind and kind != "LOCKUP_CONTENT_TYPE_VIDEO":
+        return None
+    md = ((v.get("metadata") or {}).get("lockupMetadataViewModel") or {})
+    title = ((md.get("title") or {}).get("content") or "").strip()
+    channel = ""
+    rows = (((md.get("metadata") or {}).get("contentMetadataViewModel") or {}).get("metadataRows")) or []
+    for row in rows:
+        for part in (row.get("metadataParts") or []):
+            txt = ((part.get("text") or {}).get("content") or "").strip()
+            if txt:
+                channel = txt
+                break
+        if channel:
+            break
+    thumb = ""
+    for tv in _walk(v.get("contentImage") or {}, "thumbnailViewModel"):
+        sources = (((tv.get("image") or {}).get("sources")) or [])
+        if sources:
+            thumb = sources[-1].get("url") or sources[0].get("url") or ""
+            break
+    return _yt_item(vid, title, channel, "", thumb)
+
+
+def _yt_collect(data: dict, limit: int) -> list[dict]:
+    """검색 응답 JSON → 영상 목록 (videoRenderer 우선, 없으면 lockupViewModel)"""
     out: list[dict] = []
     seen: set[str] = set()
     for v in _walk(data, "videoRenderer"):
-        vid = v.get("videoId") or ""
-        if not vid or vid in seen:
-            continue
-        title = ""
-        tr = v.get("title") or {}
-        if isinstance(tr.get("runs"), list) and tr["runs"]:
-            title = tr["runs"][0].get("text", "")
-        elif tr.get("simpleText"):
-            title = tr["simpleText"]
-        channel = ""
-        owner = v.get("ownerText") or v.get("longBylineText") or {}
-        if isinstance(owner.get("runs"), list) and owner["runs"]:
-            channel = owner["runs"][0].get("text", "")
-        dur = (v.get("lengthText") or {}).get("simpleText", "")
-        thumbs = (((v.get("thumbnail") or {}).get("thumbnails")) or [])
-        thumb = thumbs[-1].get("url", "") if thumbs else ""
-        if thumb.startswith("//"):
-            thumb = "https:" + thumb
-        seen.add(vid)
-        out.append({
-            "id": vid, "title": html.unescape(title), "channel": html.unescape(channel),
-            "thumbnail": thumb, "duration": dur,
-            "url": "https://www.youtube.com/watch?v=" + vid,
-        })
+        item = _yt_from_renderer(v)
+        if item and item["id"] not in seen:
+            seen.add(item["id"])
+            out.append(item)
+        if len(out) >= limit:
+            return out
+    if out:
+        return out
+    for v in _walk(data, "lockupViewModel"):
+        item = _yt_from_lockup(v)
+        if item and item["id"] not in seen:
+            seen.add(item["id"])
+            out.append(item)
         if len(out) >= limit:
             break
     return out
+
+
+def _yt_innertube(q: str, limit: int, params: str | None, client: dict) -> list[dict]:
+    payload: dict = {"context": {"client": dict(client)}, "query": q}
+    if params:
+        payload["params"] = params
+    req = Request(
+        YT_IT_URL + "&key=" + YT_IT_KEY,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": UA,
+            "Accept-Language": "ko-KR,ko;q=0.9,en;q=0.6",
+            "Origin": "https://www.youtube.com",
+            "X-YouTube-Client-Name": "1",
+            "X-YouTube-Client-Version": client["clientVersion"],
+        },
+        method="POST",
+    )
+    with urlopen(req, timeout=10) as res:
+        data = json.loads(res.read().decode("utf-8", "replace"))
+    if isinstance(data, dict) and data.get("error"):
+        raise RuntimeError("유튜브 응답 오류: " + str((data.get("error") or {}).get("message"))[:80])
+    return _yt_collect(data, limit)
+
+
+def yt_search_sync(q: str, limit: int) -> list[dict]:
+    """유튜브 영상 검색 — InnerTube JSON API.
+
+    짧은 시간에 여러 번 부르면 유튜브가 '빈 껍데기'(검색 칸만 있고 결과 카드가
+    하나도 없는 응답)를 슬쩍 돌려줄 때가 있다. 그래서 결과가 비면 바로 포기하지
+    않고 클라이언트 판·필터를 바꿔 잠깐 쉬며 다시 묻는다(최대 3번).
+    """
+    tries = (
+        (YT_CLIENTS[0], YT_VIDEO_ONLY, 0.0),
+        (YT_CLIENTS[1], YT_VIDEO_ONLY, 0.35),
+        (YT_CLIENTS[0], None, 0.7),
+    )
+    last_exc: Exception | None = None
+    for client, params, pause in tries:
+        if pause:
+            time.sleep(pause)
+        try:
+            items = _yt_innertube(q, limit, params, client)
+        except Exception as exc:      # 네트워크·차단·형식 변경 → 다음 방법
+            last_exc = exc
+            continue
+        if items:
+            return items
+    if last_exc is not None:
+        raise last_exc
+    return []
 
 
 def chzzk_search_sync(q: str, limit: int) -> list[dict]:
@@ -1343,8 +1455,8 @@ async def ai_quiz(body: QuizIn):
     if not types:
         raise HTTPException(status_code=400, detail="유형은 " + " · ".join(QUIZ_TYPES) + " 중에서 골라 주세요.")
     count = int(body.count or 5)
-    if count < 1 or count > 20:
-        raise HTTPException(status_code=400, detail="문항 수는 1~20 사이로 정해 주세요.")
+    if count < 1 or count > 50:
+        raise HTTPException(status_code=400, detail="문항 수는 1~50 사이로 정해 주세요.")
     system = ("너는 대학 교수다. 강의 내용으로 시험 문제를 낸다. 문제는 한국어, "
               "정답이 하나로 분명하게, 노트에 없는 내용은 내지 않는다. 반드시 JSON 만 출력한다.")
     user = (
