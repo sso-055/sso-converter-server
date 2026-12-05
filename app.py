@@ -65,7 +65,7 @@ from pydantic import BaseModel
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 
-APP_VERSION = "1.4.2"
+APP_VERSION = "1.4.3"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/125.0 Safari/537.36")
 MAX_MB = int(os.getenv("MAX_MB", "40"))
@@ -735,7 +735,7 @@ async def twitch_search(q: str = Query(""), limit: int = Query(8, ge=1, le=20)):
 
 
 # =========================================================
-# 가사로 노래 찾기 — GET /lyrics/search  (v1.4.2)
+# 가사로 노래 찾기 — GET /lyrics/search  (v1.4.3)
 # ---------------------------------------------------------
 # 가사 한 줄(한국어·영어)만 넣으면 곡을 찾아 준다.
 #   1) 유튜브에서 그 가사를 검색해 '가수 - 곡' 후보를 만들고 같은 곡은 묶는다
@@ -946,17 +946,27 @@ def _lyr_lrclib(title: str, artist: str):
 
 
 def _lyr_score(query: str, lyrics: str) -> float:
-    """넣은 가사가 그 곡 가사 안에 얼마나 들어 있는지 (0~1)"""
+    """넣은 가사가 그 곡 가사 안에 얼마나 들어 있는지 (0~1).
+    'a · the · 나를' 같은 짧은 낱말이 우연히 겹치는 것을 막으려고
+    2~3 낱말 연속 덩어리(붙여 쓴 글자)로 견준다."""
     if not lyrics:
         return 0.0
     nq, nl = _lyr_norm(query), _lyr_norm(lyrics)
     if nq and nq in nl:
         return 1.0
-    words = _lyr_words(query)
+    words = [w for w in (_lyr_norm(x) for x in _lyr_words(query)) if w]
     if not words:
         return 0.0
-    hit = sum(1 for w in words if _lyr_norm(w) and _lyr_norm(w) in nl)
-    return hit / len(words)
+    grams: list[str] = []
+    for n in (3, 2):
+        for i in range(len(words) - n + 1):
+            g = "".join(words[i:i + n])
+            if len(g) >= 4:
+                grams.append(g)
+    if grams:
+        hit = sum(1 for g in grams if g in nl)
+        return round(hit / len(grams), 3)
+    return 1.0 if words[0] in nl else 0.0
 
 
 def _lyr_verify(group: dict, query: str) -> tuple[float, dict | None]:
