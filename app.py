@@ -22,6 +22,8 @@ SSO'S HUB — 무료 문서 변환 서버
   GET /lyrics/search?q=가사한줄   가사 → 곡 후보 + 실제 등록된 플랫폼 주소만
   · 유튜브 검색으로 후보를 뽑고 LRCLIB 가사 DB로 그 가사가 맞는지 확인한 뒤
     Apple Music(iTunes) · YouTube · YouTube Music · Deezer 에 있는 곳만 links 에 넣는다.
+  · v1.4.1: 정확히 맞는 곡이 없고 한글로 적혀 있으면(예: "비커즈 아임 해피 클랩 어롱")
+    한글 발음 사전으로 영어 가사로 되살려 다시 찾고 guess: true 로 1~3곡을 추측해 준다.
 
 변환 방식
   · DOCX · PPTX · XLSX · ODT · RTF · TXT → LibreOffice(soffice) → PDF  (배치 그대로)
@@ -60,7 +62,7 @@ from pydantic import BaseModel
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.1"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/125.0 Safari/537.36")
 MAX_MB = int(os.getenv("MAX_MB", "40"))
@@ -730,7 +732,7 @@ async def twitch_search(q: str = Query(""), limit: int = Query(8, ge=1, le=20)):
 
 
 # =========================================================
-# 가사로 노래 찾기 — GET /lyrics/search  (v1.4.0)
+# 가사로 노래 찾기 — GET /lyrics/search  (v1.4.1)
 # ---------------------------------------------------------
 # 가사 한 줄(한국어·영어)만 넣으면 곡을 찾아 준다.
 #   1) 유튜브에서 그 가사를 검색해 '가수 - 곡' 후보를 만들고 같은 곡은 묶는다
@@ -1167,12 +1169,702 @@ def _lyr_platforms(group: dict, query: str) -> dict:
     }
 
 
+# ── 한글로 적은 영어 발음 → 영어 가사 (v1.4.1 추측 검색) ────────────
+#  "비커즈 아임 해피 클랩 어롱" 처럼 영어 가사를 한글 발음으로 적어 넣는 경우가 있다.
+#  정확 검색(1차)이 아무것도 못 찾았을 때만 이 사전으로 영어 낱말을 되살리고,
+#  그 영어 문장을 유튜브에 다시 물어 LRCLIB 가사와 대조해 1~3곡을 '추측'으로 낸다.
+#  사전에 없는 낱말은 한글 자모를 로마자로 옮겨(개정 로마자) 비슷하게 써 본다.
+KO_EN_LIST = """
+아이 i
+아임 i'm
+아이엠 i am
+미 me
+마이 my
+마인 mine
+유 you
+유어 your
+요 you
+위 we
+아워 our
+어스 us
+데이 they|day
+뎀 them
+디어 their
+히 he
+힘 him
+시 she|see
+허 her
+잇 it
+이츠 it's
+잇츠 it's
+디스 this
+댓 that
+댓츠 that's
+디즈 these
+도즈 those
+미셀프 myself
+유어셀프 yourself
+셀프 self
+피플 people
+에브리바디 everybody
+썸바디 somebody
+노바디 nobody
+썸원 someone
+에브리원 everyone
+애니원 anyone
+맨 man
+우먼 woman
+걸 girl
+보이 boy
+베이비 baby
+달링 darling
+허니 honey
+프렌드 friend
+프렌즈 friends
+브라더 brother
+시스터 sister
+마마 mama
+파파 papa
+맘 mom
+대디 daddy
+패밀리 family
+러버 lover
+키즈 kids
+칠드런 children
+엔젤 angel
+데빌 devil
+비 be
+이즈 is
+아 are
+워즈 was
+워 were
+빈 been
+해브 have
+해즈 has
+해드 had
+두 do
+더즈 does
+디드 did
+돈 don't
+두잇 do it
+캔 can
+캔트 can't
+윌 will
+우드 would
+쿠드 could
+슈드 should
+고 go
+고잉 going
+컴 come
+컴잉 coming
+갓 got
+갓투 gotta
+겟 get
+기브 give
+테이크 take
+메이크 make
+노 know|no
+씽크 think
+원트 want
+니드 need
+필 feel
+필링 feeling
+필즈 feels
+터치 touch
+홀드 hold
+키스 kiss
+미스 miss
+러브 love
+러빙 loving
+헤이트 hate
+크라이 cry
+크라잉 crying
+스마일 smile
+스마일링 smiling
+댄스 dance
+댄싱 dancing
+싱 sing
+싱잉 singing
+플레이 play
+스톱 stop
+스타트 start
+스탠드 stand
+워크 walk
+런 run
+플라이 fly
+플라잉 flying
+라이드 ride
+드라이브 drive
+무브 move
+셰이크 shake
+클랩 clap
+점프 jump
+샤인 shine
+샤이닝 shining
+번 burn
+번잉 burning
+브레이크 break
+파이트 fight
+웨이트 wait
+스테이 stay
+리브 leave
+세이 say
+세드 said
+텔 tell
+톡 talk
+히어 hear
+리슨 listen
+룩 look
+왓치 watch
+리멤버 remember
+포겟 forget
+드림 dream
+위시 wish
+프레이 pray
+빌리브 believe
+트라이 try
+트라잉 trying
+다잉 dying
+쇼 show
+세이브 save
+렛 let
+렛츠 let's
+레츠 let's
+워너 wanna
+고나 gonna
+컴온 come on
+오픈 open
+클로즈 close
+라이즈 rise
+페이드 fade
+브링 bring
+캐리 carry
+풀 pull
+푸시 push
+빌드 build
+테이킹 taking
+메이킹 making
+기빙 giving
+커밍 coming
+리빙 living
+러닝 running
+워킹 working
+스탠딩 standing
+슬립 sleep
+슬리핑 sleeping
+웨이크 wake
+드링크 drink
+이팅 eating
+해피 happy
+새드 sad
+로널리 lonely
+하트 heart
+소울 soul
+마인드 mind
+바디 body
+헤드 head
+핸드 hand
+핸즈 hands
+페이스 face
+아이즈 eyes
+티어스 tears
+라이프 life
+타임 time
+나이트 night
+투나잇 tonight
+투데이 today
+투모로우 tomorrow
+예스터데이 yesterday
+모닝 morning
+이브닝 evening
+선 sun
+문 moon
+스타 star
+스타즈 stars
+스카이 sky
+레인 rain
+파이어 fire
+윈드 wind
+썸머 summer
+윈터 winter
+스프링 spring
+폴 fall
+웨이브 wave
+월드 world
+시티 city
+로드 road
+스트리트 street
+홈 home
+하우스 house
+룸 room
+도어 door
+윈도우 window
+라이트 light
+다크 dark
+블루 blue
+레드 red
+블랙 black
+화이트 white
+핑크 pink
+골드 gold
+컬러 color
+송 song
+뮤직 music
+사운드 sound
+보이스 voice
+워드 word
+스토리 story
+트러블 trouble
+트러블즈 troubles
+페인 pain
+헤븐 heaven
+헬 hell
+파라다이스 paradise
+프리덤 freedom
+트루 true
+트루스 truth
+트러스트 trust
+미러클 miracle
+매직 magic
+멜로디 melody
+리듬 rhythm
+그래비티 gravity
+스페이스 space
+플래닛 planet
+파워 power
+글로리 glory
+위너 winner
+드림즈 dreams
+메모리 memory
+모먼트 moment
+세컨드 second
+미닛 minute
+위크 week
+먼스 month
+이어 year
+웨폰 weapon
+아미 army
+솔저 soldier
+퀸 queen
+킹 king
+크라운 crown
+다이아몬드 diamond
+실버 silver
+머니 money
+워터 water
+오션 ocean
+씨 sea
+비치 beach
+아일랜드 island
+마운틴 mountain
+리버 river
+플라워 flower
+로즈 rose
+가든 garden
+트리 tree
+리프 leaf
+스톤 stone
+월 wall
+브릿지 bridge
+타워 tower
+스쿨 school
+클래스 class
+북 book
+페이지 page
+페이퍼 paper
+레터 letter
+메시지 message
+콜 call
+폰 phone
+라디오 radio
+무비 movie
+스크린 screen
+카메라 camera
+픽처 picture
+포토 photo
+셰도우 shadow
+스피릿 spirit
+고스트 ghost
+몬스터 monster
+슈퍼 super
+히어로 hero
+윙 wing
+윙스 wings
+페더 feather
+클라우드 cloud
+썬더 thunder
+스톰 storm
+스노우 snow
+아이스 ice
+굿 good
+배드 bad
+비터 bitter
+스위트 sweet
+콜드 cold
+핫 hot
+웜 warm
+쿨 cool
+영 young
+올드 old
+뉴 new
+빅 big
+스몰 small
+하이 high
+로우 low
+패스트 fast
+슬로우 slow
+롱 long
+쇼트 short
+리틀 little
+매니 many
+머치 much
+애니 any
+섬 some
+프리 free
+풀 full
+엠프티 empty
+스트롱 strong
+브레이브 brave
+크레이지 crazy
+샤이 shy
+프라우드 proud
+뷰티풀 beautiful
+프리티 pretty
+큐트 cute
+리얼 real
+클리어 clear
+브라이트 bright
+딥 deep
+와이드 wide
+리치 rich
+푸어 poor
+헤비 heavy
+파서블 possible
+더 the
+어 a
+언 an
+앤드 and
+앤 and
+벗 but
+오어 or
+소 so
+커즈 cause
+비커즈 because
+올 all
+올웨이즈 always
+네버 never
+에버 ever
+포에버 forever
+온리 only
+저스트 just
+모어 more
+모스트 most
+베리 very
+리얼리 really
+이븐 even
+스틸 still
+어게인 again
+어라운드 around
+어바웃 about
+어웨이 away
+업 up
+다운 down
+오버 over
+언더 under
+쓰루 through
+인투 into
+아웃 out
+오프 off
+온 on
+인 in
+앳 at
+투 to
+포 for|four
+프롬 from
+위드 with
+위다웃 without
+비포 before
+애프터 after
+틸 till
+언틸 until
+비사이드 beside
+비하인드 behind
+비트윈 between
+어롱 along
+어크로스 across
+어보브 above
+빌로우 below
+라이크 like
+원 one
+쓰리 three
+파이브 five
+텐 ten
+헌드레드 hundred
+사우전드 thousand
+밀리언 million
+예스 yes
+오 oh
+예아 yeah
+헤이 hey
+왓 what
+왓츠 what's
+와이 why
+하우 how
+웬 when
+웨어 where
+후 who
+위치 which
+나우 now
+덴 then
+오브 of
+투게더 together
+어론 alone
+어게인스트 against
+메이비 maybe
+어리 early
+레이트 late
+히얼 here
+데어 there
+에브리웨어 everywhere
+섬웨어 somewhere
+노웨어 nowhere
+"""
+KO_EN_WORDS: dict[str, tuple[str, ...]] = {}
+for _ko_line in KO_EN_LIST.strip().splitlines():
+    _ko_line = _ko_line.strip()
+    if not _ko_line:
+        continue
+    _ko_word, _, _ko_en = _ko_line.partition(" ")
+    _ko_opts = tuple(x.strip() for x in _ko_en.split("|") if x.strip())
+    if _ko_word and _ko_opts and _ko_word not in KO_EN_WORDS:
+        KO_EN_WORDS[_ko_word] = _ko_opts
+del _ko_line, _ko_word, _ko_en, _ko_opts
+
+_KO_ROMA_INITIAL = ("g", "kk", "n", "d", "tt", "r", "m", "b", "pp", "s", "ss", "", "j", "jj",
+                    "ch", "k", "t", "p", "h")
+_KO_ROMA_MEDIAL = ("a", "ae", "ya", "yae", "eo", "e", "yeo", "ye", "o", "wa", "wae", "oe",
+                   "yo", "u", "wo", "we", "wi", "yu", "eu", "ui", "i")
+_KO_ROMA_FINAL = ("", "k", "k", "k", "n", "n", "n", "t", "l", "k", "m", "p", "l", "l", "p",
+                  "l", "m", "p", "p", "t", "t", "ng", "t", "t", "k", "t", "p", "t")
+
+
+def _ko_roman(word: str) -> str:
+    """한글 낱말 → 로마자 (개정 로마자 표기). 사전에 없는 낱말의 마지막 수단."""
+    out: list[str] = []
+    for ch in str(word or ""):
+        code = ord(ch) - 0xAC00
+        if 0 <= code < 11172:
+            out.append(_KO_ROMA_INITIAL[code // 588] +
+                       _KO_ROMA_MEDIAL[(code % 588) // 28] +
+                       _KO_ROMA_FINAL[code % 28])
+        elif ch.isalnum():
+            out.append(ch.lower())
+    return "".join(out)
+
+
+def _ko_segment(word: str) -> list[str]:
+    """'비커즈아임' 처럼 붙여 쓴 한글을 사전 낱말로 나눈다 (긴 낱말부터)."""
+    n = len(word)
+    parts: list[str] = []
+    i = 0
+    while i < n:
+        hit = ""
+        for size in range(min(6, n - i), 1, -1):
+            if word[i:i + size] in KO_EN_WORDS:
+                hit = word[i:i + size]
+                break
+        if hit:
+            parts.append(hit)
+            i += len(hit)
+            continue
+        j = i + 1                       # 사전 낱말이 다시 시작되는 곳까지 묶는다
+        while j < n and not any(word[j:j + s] in KO_EN_WORDS
+                                for s in range(2, min(6, n - j) + 1)):
+            j += 1
+        parts.append(word[i:j])
+        i = j
+    return parts
+
+
+def _ko_english(word: str) -> list[str]:
+    """한글 발음 낱말 하나 → 영어 낱말 후보들. 모르면 로마자 하나."""
+    w = str(word or "").strip().lower()
+    if not w:
+        return []
+    if w in KO_EN_WORDS:
+        return list(KO_EN_WORDS[w])
+    if not _lyr_hangul(w):
+        return [w]
+    parts = _ko_segment(w)
+    if len(parts) > 1:
+        out: list[str] = []
+        for p in parts:
+            got = _ko_english(p)
+            out.append(got[0] if got else _ko_roman(p))
+        return [" ".join(out)]
+    return [_ko_roman(w)]
+
+
+def _ko_guess_queries(query: str) -> list[str]:
+    """한글로 적은 가사 → 영어 가사 후보 문장 (사전 표기 우선, 최대 4개)."""
+    tokens = re.findall(r"[가-힣]+|[A-Za-z']+", str(query or ""))
+    if not tokens or not any(_lyr_hangul(t) for t in tokens):
+        return []
+    opts: list[list[str]] = []
+    known = total = 0
+    for t in tokens:
+        if _lyr_hangul(t):
+            total += 1
+            if t in KO_EN_WORDS:
+                known += 1
+            opts.append(_ko_english(t) or [_ko_roman(t)])
+        else:
+            opts.append([t.lower()])
+    base = [o[0] for o in opts]
+    cands = [" ".join(base).strip()]
+    for idx, o in enumerate(opts):        # 두 번째 표기가 있는 낱말은 하나씩 바꿔 본다
+        if len(cands) >= 3:
+            break
+        if len(o) > 1:
+            alt = list(base)
+            alt[idx] = o[1]
+            c = " ".join(alt).strip()
+            if c and c not in cands:
+                cands.append(c)
+    roma = " ".join(_ko_roman(t) if _lyr_hangul(t) else t.lower() for t in tokens).strip()
+    if known < total and roma and roma not in cands:
+        cands.append(roma)
+    out: list[str] = []
+    for c in cands:
+        c = re.sub(r"\s+", " ", c).strip()
+        if len(c) > 1 and c not in out:
+            out.append(c)
+    return out[:4]
+
+
+def _lyr_phon_score(said: str, lyrics: str) -> float:
+    """영어로 되살린 가사가 그 곡 가사 안에 얼마나 들어 있는지 (0~1)"""
+    if not said or not lyrics:
+        return 0.0
+    nl = _lyr_norm(lyrics)
+    norm = [_lyr_norm(t) for t in re.split(r"[^A-Za-z0-9']+", str(said))]
+    norm = [t for t in norm if t]
+    if not norm:
+        return 0.0
+    hit = sum(1 for t in norm if t in nl)
+    pairs = sum(1 for a, b in zip(norm, norm[1:]) if a and b and (a + b) in nl)
+    sc = hit / len(norm)
+    if pairs:
+        sc = min(1.0, sc + 0.1 * min(pairs, 3))
+    return round(sc, 3)
+
+
+def _lyr_guess_verify(group: dict, cands: list[str]) -> tuple[float, dict | None, str]:
+    """추측 후보 곡의 가사에 '영어로 되살린 문장'이 실제로 있는지 확인한다."""
+    combos: list[tuple[str, str]] = []
+    for t in group["titles"][:2]:
+        for a in (group["artists"][:2] or [""]):
+            if (t, a) not in combos:
+                combos.append((t, a))
+    best: tuple[float, dict | None, str] = (0.0, None, "")
+    for t, a in combos[:2]:
+        rec = _lyr_lrclib(t, a)
+        if not rec:
+            continue
+        lyr = rec.get("plainLyrics") or rec.get("syncedLyrics") or ""
+        for cand in cands:
+            sc = _lyr_phon_score(cand, lyr)
+            if sc > best[0]:
+                best = (sc, rec, cand)
+        if best[0] >= 0.999:
+            break
+    return best
+
+
+def _lyr_guess_items(query: str, limit: int = 3) -> list[dict]:
+    """한글 발음으로 적힌 영어 가사 → 유력한 곡 1~3개 (guess: true)"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    cands = _ko_guess_queries(query)
+    if not cands:
+        return []
+    groups: list[dict] = []
+    seen: set[str] = set()
+    terms = [c + " lyrics" for c in cands[:2]] + [query + " 가사"]
+    for term in terms:
+        try:
+            vids = yt_search_sync(term, 12)
+        except Exception:
+            continue
+        for g in _lyr_clusters(vids)[:6]:
+            key = _lyr_base(g["titles"][0])
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            groups.append(g)
+        if len(groups) >= 8:
+            break
+    if not groups:
+        return []
+    groups = groups[:8]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        checked = list(pool.map(lambda g: _lyr_guess_verify(g, cands), groups))
+    scored: list[dict] = []
+    for g, (sc, rec, cand) in zip(groups, checked):
+        if not rec or sc < 0.8:
+            continue
+        g["lyricScore"] = sc
+        g["lrc"] = rec
+        g["heardAs"] = cand
+        scored.append(g)
+    if not scored:
+        return []
+    scored.sort(key=lambda g: (-round(float(g["lyricScore"]), 3), g["rank"]))
+    picked = scored[:limit]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        items = list(pool.map(lambda g: _lyr_platforms(g, g.get("heardAs") or query), picked))
+    out: list[dict] = []
+    for g, it in zip(picked, items):
+        if not it or not it.get("links"):
+            continue
+        # 'Happy - Pharrell Williams' 가 'Pharrell Williams - Happy' 로 한 번 더 온 경우
+        if any(_lyr_same(it["title"], o["artist"]) and _lyr_same(it["artist"], o["title"])
+               for o in out):
+            continue
+        it["guess"] = True
+        it["matchNote"] = "확실하진 않지만 이 노래로 추측돼요"
+        it["heardAs"] = g.get("heardAs") or ""
+        it["score"] = round(float(g["lyricScore"]), 2)
+        out.append(it)
+    return out
+
+
+def _lyr_guess_response(query: str, limit: int) -> dict | None:
+    """한글 발음 추측 결과를 응답 모양으로. 추측이 없으면 None."""
+    try:
+        guesses = _lyr_guess_items(query, min(3, max(1, limit)))
+    except Exception:
+        return None
+    if not guesses:
+        return None
+    heard = guesses[0].get("heardAs") or ""
+    note = "확실하진 않지만 이 노래로 추측돼요."
+    if heard:
+        note = "한글로 적은 영어 발음으로 보고 ‘" + heard + "’ 쪽으로 찾아봤어요. " + note
+    return {"ok": True, "q": query, "count": len(guesses), "items": guesses,
+            "guess": True, "heardAs": heard, "note": note}
+
+
 def lyrics_search_sync(query: str, limit: int = 4) -> dict:
     from concurrent.futures import ThreadPoolExecutor
 
     videos = yt_search_sync(query, 12)
     groups = _lyr_clusters(videos)
     if not groups:
+        # v1.4.1: 한글로 적은 영어 발음이면 영어로 되살려 추측해 본다
+        guess = _lyr_guess_response(query, limit) if _lyr_hangul(query) else None
+        if guess:
+            return guess
         return {"ok": True, "q": query, "count": 0, "items": [],
                 "note": "가사로 곡을 찾지 못했어요. 다른 한 줄로 다시 시도해 보세요."}
 
@@ -1204,6 +1896,11 @@ def lyrics_search_sync(query: str, limit: int = 4) -> dict:
     note = ""
     if items and not any(i["lyricMatch"] for i in items):
         note = "가사 DB에 없는 곡이라 제목·가수로 찾은 후보예요. 맞는지 한 번 봐 주세요."
+    # v1.4.1: 정확히 맞는 곡이 하나도 없고 한글로 적혀 있으면 발음 추측을 먼저 보여 준다
+    if not any(i["lyricMatch"] for i in items) and _lyr_hangul(query):
+        guess = _lyr_guess_response(query, limit)
+        if guess:
+            return guess
     return {"ok": True, "q": query, "count": len(items), "items": items, "note": note}
 
 
