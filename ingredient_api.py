@@ -539,8 +539,9 @@ def _search_product(q: str, field: str, limit: int):
             nm = r["name"]
             nn = _norm(nm)
             bulk = 1 if ("원료" in nm or "수입" in nm) else 0
+            has_main = 0 if re.search(r"\([^)]+\)", nm) else 1
             form = 0 if re.search(r"(정|캡슐|연고|크림|시럽|겔|액|산|좌제|패치|주)", nm) else 1
-            return (bulk, 0 if nq and nn.startswith(nq) else 1,
+            return (bulk, has_main, 0 if nq and nn.startswith(nq) else 1,
                     0 if nq and nq in nn else 1, form, len(nm))
 
         uniq.sort(key=drug_rank)
