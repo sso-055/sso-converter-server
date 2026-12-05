@@ -65,7 +65,11 @@ from pydantic import BaseModel
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 
-APP_VERSION = "1.4.3"
+# 성분 검색기 (2026-12-05 추가 · v1.5.0) — /ingredient/* 라우트
+from ingredient_api import (api_analyze, api_search_ingredient, api_search_product,
+                           api_status, router as ingredient_router)
+
+APP_VERSION = "1.5.0"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/125.0 Safari/537.36")
 MAX_MB = int(os.getenv("MAX_MB", "40"))
@@ -80,6 +84,11 @@ SUPPORTED = OFFICE_EXTS | HWP_EXTS
 app = FastAPI(title="SSO'S HUB Converter", version=APP_VERSION)
 
 _origins = [o.strip() for o in os.getenv("ALLOW_ORIGINS", "*").split(",") if o.strip()]
+try:
+    app.include_router(ingredient_router)
+except Exception:  # 라우터 등록이 안 되는 환경에서도 아래 개별 라우트가 있어요
+    pass
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_origins or ["*"],
@@ -322,6 +331,8 @@ def root():
         "search": ["/youtube/suggest?q=", "/youtube/search?q=",
                    "/chzzk/search?q=", "/twitch/search?q="],
         "lyrics": ["/lyrics/search?q="],
+        "ingredient": ["/ingredient/search-product?q=&field=", "/ingredient/search-by-ingredient?q=&field=",
+                       "/ingredient/analyze", "/ingredient/status"],
         "ai": ["/ai/transcribe", "/ai/transcribe-summarize", "/ai/summarize-text", "/ai/quiz", "/ai/grade"],
     }
 
@@ -335,6 +346,7 @@ def health():
         "hwp": has_pyhwp(),
         "max_mb": MAX_MB,
         "timeout": TIMEOUT,
+        "ingredient": True,
         "ai": {"groq": bool(GROQ_API_KEY), "gemini": bool(GEMINI_API_KEY),
                "groq_model": GROQ_MODEL, "groq_chain": GROQ_CHAT_MODELS,
                "groq_light": GROQ_LIGHT_MODELS, "gemini_model": GEMINI_MODEL},
@@ -2963,6 +2975,46 @@ async def ai_grade(body: GradeIn):
         "feedback": str(g.get("feedback", "")).strip(),
         "better_answer": str(g.get("better_answer", "")).strip(),
     })
+
+
+# ── 성분 검색기 (v1.5.0) ──────────────────────────────────────
+@app.get("/ingredient/search-product")
+def ingredient_search_product(q: str = Query("", max_length=60),
+                              field: str = Query("cosmetic"),
+                              limit: int = Query(6, ge=1, le=12)):
+    return JSONResponse(api_search_product(q, field, limit))
+
+
+@app.get("/ingredient/search-by-ingredient")
+def ingredient_search_by_ingredient(q: str = Query("", max_length=60),
+                                    field: str = Query("cosmetic"),
+                                    limit: int = Query(8, ge=1, le=12)):
+    try:
+        return JSONResponse(api_search_ingredient(q, field, limit))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/ingredient/analyze")
+def ingredient_analyze_get(text: str = Query("", max_length=8000),
+                           field: str = Query("cosmetic")):
+    if not (text or "").strip():
+        raise HTTPException(status_code=400, detail="분석할 전성분을 붙여넣어 주세요.")
+    return JSONResponse(api_analyze(text, field))
+
+
+@app.post("/ingredient/analyze")
+async def ingredient_analyze_post(body: dict):
+    text = str((body or {}).get("text") or "")
+    field = str((body or {}).get("field") or "cosmetic")
+    if not text.strip():
+        raise HTTPException(status_code=400, detail="분석할 전성분을 붙여넣어 주세요.")
+    return JSONResponse(api_analyze(text, field))
+
+
+@app.get("/ingredient/status")
+def ingredient_status():
+    return JSONResponse(api_status())
 
 
 @app.exception_handler(HTTPException)
