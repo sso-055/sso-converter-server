@@ -18,6 +18,11 @@ SSO'S HUB — 무료 문서 변환 서버
   GET /twitch/search?q=asmr     트위치 채널 검색 (공개 GQL)
   · 외부 응답은 짧게 메모리에 담아 두어(60초) 같은 검색을 다시 빠르게 돌려준다.
 
+가사로 노래 찾기 (2026-12-05 추가 · v1.4.0 · SSO'S HUB 플레이리스트 페이지)
+  GET /lyrics/search?q=가사한줄   가사 → 곡 후보 + 실제 등록된 플랫폼 주소만
+  · 유튜브 검색으로 후보를 뽑고 LRCLIB 가사 DB로 그 가사가 맞는지 확인한 뒤
+    Apple Music(iTunes) · YouTube · YouTube Music · Deezer 에 있는 곳만 links 에 넣는다.
+
 변환 방식
   · DOCX · PPTX · XLSX · ODT · RTF · TXT → LibreOffice(soffice) → PDF  (배치 그대로)
   · HWPX → 안의 XML(hp:t)에서 글을 뽑아 PDF                    (배치는 조금 달라요)
@@ -43,6 +48,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import unicodedata
 import zipfile
 from pathlib import Path
 from urllib.error import HTTPError
@@ -54,7 +60,7 @@ from pydantic import BaseModel
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 
-APP_VERSION = "1.3.3"
+APP_VERSION = "1.4.0"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/125.0 Safari/537.36")
 MAX_MB = int(os.getenv("MAX_MB", "40"))
@@ -310,6 +316,7 @@ def root():
         "health": "/health",
         "search": ["/youtube/suggest?q=", "/youtube/search?q=",
                    "/chzzk/search?q=", "/twitch/search?q="],
+        "lyrics": ["/lyrics/search?q="],
         "ai": ["/ai/transcribe", "/ai/transcribe-summarize", "/ai/summarize-text", "/ai/quiz", "/ai/grade"],
     }
 
@@ -720,6 +727,505 @@ async def twitch_search(q: str = Query(""), limit: int = Query(8, ge=1, le=20)):
             raise HTTPException(status_code=502, detail=f"트위치 검색에 실패했어요: {exc}") from exc
         hit = cache_put(key, {"ok": True, "q": word, "items": items})
     return hit
+
+
+# =========================================================
+# 가사로 노래 찾기 — GET /lyrics/search  (v1.4.0)
+# ---------------------------------------------------------
+# 가사 한 줄(한국어·영어)만 넣으면 곡을 찾아 준다.
+#   1) 유튜브에서 그 가사를 검색해 '가수 - 곡' 후보를 만들고 같은 곡은 묶는다
+#   2) LRCLIB(공개 가사 DB)로 그 가사가 정말 그 곡의 것인지 확인한다
+#   3) Apple Music · YouTube · YouTube Music · Deezer 에 실제로 있는 곳만
+#      links 에 넣는다 — 없는 곳은 키 자체를 만들지 않아 버튼이 뜨지 않는다
+#   · 바깥 응답은 6시간 담아 둬서 같은 가사를 다시 찾을 때 바로 돌려준다
+# =========================================================
+
+LYR_CACHE: dict[str, tuple[float, dict]] = {}
+LYR_TTL = 6 * 3600
+LYR_UA = "SSOHubLyrics/1.4 (https://ssos-hub.pages.dev)"
+
+# 제목 끝에 붙는 꼬리표 — 지워도 곡 이름은 그대로인 말들
+LYR_NOISE_WORDS = (
+    "official", "공식", "뮤직비디오", "music video", "m/v", "mv", "lyrics", "lyric",
+    "가사", "해석", "번역", "자막", "sub", "audio", "visualizer", "performance",
+    "dance practice", "live", "라이브", "remaster", "version", "ver", "4k", "hd",
+    "무대", "직캠", "fan cam", "full album", "playlist", "재생목록", "1시간", "ost",
+    "original", "teaser", "티저", "stage", "color coded",
+)
+# 이런 말이 있으면 그 곡의 음원이 아니라 다른 영상이라 건너뛴다
+_LYR_JUNK_RE = re.compile(
+    r"\b(karaoke|inst|instrumental|cover|reaction|tutorial|slowed|shorts)\b|"
+    r"노래방|금영|리메이크|리액션|강좌|플레이리스트|모음|1시간|sped\s*up|8d\s*audio",
+    re.I,
+)
+
+
+def _lyr_norm(s: str) -> str:
+    s = unicodedata.normalize("NFKC", str(s or "")).lower()
+    return re.sub(r"[^0-9a-z가-힣]+", "", s)
+
+
+def _lyr_words(s: str) -> list[str]:
+    s = unicodedata.normalize("NFKC", str(s or "")).lower()
+    return [w for w in re.split(r"[^0-9a-z가-힣]+", s) if len(w) > 1]
+
+
+def _lyr_hangul(s: str) -> bool:
+    return bool(re.search(r"[가-힣]", str(s or "")))
+
+
+def _lyr_junk(name: str) -> bool:
+    return bool(_LYR_JUNK_RE.search(str(name or "")))
+
+
+def _lyr_noise_text(s: str) -> bool:
+    low = str(s or "").lower()
+    return any(w in low for w in LYR_NOISE_WORDS)
+
+
+def _lyr_strip_tail(s: str) -> str:
+    """끝에 붙은 [가사/Lyrics] · (Official Video) · (… OST) 같은 꼬리표를 뗀다.
+    '(밤편지)' 처럼 곡의 다른 이름은 남겨 둔다."""
+    s = str(s or "").strip()
+    for _ in range(5):
+        if not s or s[-1] not in ")]】":
+            break
+        close_ch = s[-1]
+        open_ch = {")": "(", "]": "[", "】": "【"}[close_ch]
+        depth, idx = 0, -1
+        for i in range(len(s) - 1, -1, -1):
+            if s[i] == close_ch:
+                depth += 1
+            elif s[i] == open_ch:
+                depth -= 1
+                if depth == 0:
+                    idx = i
+                    break
+        if idx < 0:
+            break
+        if idx > 0 and _lyr_noise_text(s[idx + 1:-1]):
+            s = s[:idx].strip()
+            continue
+        break
+    return s.strip()
+
+
+def _lyr_split(raw: str) -> tuple[str, str]:
+    """유튜브 제목 → (가수, 곡). 못 나누면 ('', 제목)."""
+    t = re.sub(r"^\s*(?:[\[\(【][^\]\)】]{0,60}[\]\)】]\s*)+", "", str(raw or "")).strip()
+    t = re.sub(r"\s*[|｜]\s*[^|｜]*$", "", t).strip()      # | 채널 이름 꼬리
+    t = re.sub(r"\s*::.*$", "", t).strip()
+    t = _lyr_strip_tail(t)
+    for sep in (" _ ", " – ", " — ", " - ", " ~ "):
+        if sep in t:
+            a, b = t.split(sep, 1)
+            a, b = _lyr_strip_tail(a.strip()), _lyr_strip_tail(b.strip())
+            if a and b:
+                return a, b
+    return "", t
+
+
+def _lyr_variants(part: str) -> list[str]:
+    """'IU(아이유)' → ['IU', '아이유'] / '밤편지' → ['밤편지']"""
+    part = _lyr_strip_tail(str(part or "").strip())
+    out: list[str] = []
+    m = re.match(r"^(?P<main>[^\(\[\{]+?)\s*[\(\[\{]\s*(?P<alt>[^\)\]\}]+?)\s*[\)\]\}]", part)
+    if m:
+        for i, v in enumerate((m.group("main").strip(), m.group("alt").strip())):
+            v = re.sub(r"^\d{1,2}[\.\)]\s*", "", v).strip()
+            if not v or _lyr_noise_text(v):
+                continue
+            # '(유희열의 스케치북/You Heeyeol's Sketchbook)' 처럼 긴 주석은 곡 이름이 아니다
+            if i == 1 and (len(v) > 28 or "/" in v or "·" in v or "|" in v):
+                continue
+            if v not in out:
+                out.append(v)
+        return out
+    part = re.sub(r"^\d{1,2}[\.\)]\s*", "", part).strip()
+    if part and not _lyr_noise_text(part):
+        out.append(part)
+    return out
+
+
+def _lyr_base(s: str) -> str:
+    """'Happy (From "Despicable Me 2")' → 'happy' — 비교용으로 꼬리표를 뗀 이름"""
+    s = re.sub(r"\s*[\(\[](?:[^\(\)\[\]]|\([^\)]*\))*[\)\]]", " ", str(s or ""))
+    s = re.sub(r"\b(feat\.?|ft\.?|with)\b.*$", " ", s, flags=re.I)
+    return _lyr_norm(s)
+
+
+def _lyr_same(a: str, b: str) -> bool:
+    na, nb = _lyr_base(a), _lyr_base(b)
+    return bool(na) and na == nb
+
+
+def _lyr_penalty(name: str) -> int:
+    low = str(name or "").lower()
+    p = 0
+    for k in ("live", "라이브", "remix", "리믹스", "inst", "karaoke", "cover", "piano"):
+        if k in low:
+            p -= 2
+    return p
+
+
+def _lyr_clusters(videos: list[dict]) -> list[dict]:
+    """유튜브 결과 → 곡 덩어리. 같은 곡(다른 언어 제목 포함)은 하나로 묶는다."""
+    groups: list[dict] = []
+    for i, v in enumerate(videos):
+        raw = v.get("title") or ""
+        if not raw or _lyr_junk(raw):
+            continue
+        a_raw, t_raw = _lyr_split(raw)
+        titles = _lyr_variants(t_raw)
+        artists = _lyr_variants(a_raw) if a_raw else []
+        if not titles:
+            continue
+        if not artists:
+            ch = re.sub(r"\s*[-–]\s*topic$", "", v.get("channel") or "", flags=re.I)
+            ch = _lyr_strip_tail(ch)
+            if ch and not re.search(
+                    r"(official|공식|\btv\b|music|뮤직|채널|records|ent\.|media|1thek|kbs|mbc|sbs|mnet|stone|genie|벅스|playlist)",
+                    ch, re.I) and not _lyr_junk(ch):
+                artists = [ch]
+        hit = None
+        for g in groups:
+            if any(_lyr_same(t, gt) for t in titles for gt in g["titles"]):
+                hit = g
+                break
+        if hit is None:
+            groups.append({"rank": i, "titles": titles, "artists": artists, "videos": [v]})
+            continue
+        for t in titles:
+            if not any(_lyr_same(t, x) for x in hit["titles"]):
+                hit["titles"].append(t)
+        for a in artists:
+            if not any(_lyr_same(a, x) for x in hit["artists"]):
+                hit["artists"].append(a)
+        hit["videos"].append(v)
+        hit["rank"] = min(hit["rank"], i)
+    return groups
+
+
+def _lyr_lrclib(title: str, artist: str):
+    """LRCLIB 공개 가사 DB에서 그 곡의 가사 한 벌을 가져온다."""
+    if not title:
+        return None
+    qs = "track_name=" + quote(title)
+    if artist:
+        qs += "&artist_name=" + quote(artist)
+    try:
+        rows = fetch_json("https://lrclib.net/api/search?" + qs, timeout=8,
+                          headers={"User-Agent": LYR_UA, "Accept": "application/json"})
+    except Exception:
+        return None
+    if not isinstance(rows, list):
+        return None
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        lyr = (r.get("plainLyrics") or r.get("syncedLyrics") or "").strip()
+        if lyr:
+            return r
+    return None
+
+
+def _lyr_score(query: str, lyrics: str) -> float:
+    """넣은 가사가 그 곡 가사 안에 얼마나 들어 있는지 (0~1)"""
+    if not lyrics:
+        return 0.0
+    nq, nl = _lyr_norm(query), _lyr_norm(lyrics)
+    if nq and nq in nl:
+        return 1.0
+    words = _lyr_words(query)
+    if not words:
+        return 0.0
+    hit = sum(1 for w in words if _lyr_norm(w) and _lyr_norm(w) in nl)
+    return hit / len(words)
+
+
+def _lyr_verify(group: dict, query: str) -> tuple[float, dict | None]:
+    """그 곡의 가사에 넣은 줄이 실제로 있는지 확인한다."""
+    combos: list[tuple[str, str]] = []
+    for t in group["titles"][:2]:
+        for a in (group["artists"][:2] or [""]):
+            if (t, a) not in combos:
+                combos.append((t, a))
+    best: tuple[float, dict | None] = (0.0, None)
+    for t, a in combos[:4]:
+        rec = _lyr_lrclib(t, a)
+        if not rec:
+            continue
+        sc = _lyr_score(query, rec.get("plainLyrics") or rec.get("syncedLyrics") or "")
+        if sc > best[0] or (best[1] is None and sc > 0):
+            best = (sc, rec)
+        if sc >= 0.999:
+            break
+    return best
+
+
+def _lyr_terms(titles: list[str], artists: list[str], maxn: int = 3) -> list[str]:
+    terms: list[str] = []
+    for t in titles[:2]:
+        for a in (artists[:2] or [""]):
+            term = (t + " " + a).strip() if a else t
+            if term and term not in terms:
+                terms.append(term)
+    return terms[:maxn]
+
+
+def _lyr_apple(titles: list[str], artists: list[str]):
+    """iTunes(무료)에서 진짜 음원을 찾는다 — Apple Music 주소·앨범 아트까지"""
+    best, best_score = None, 0
+    for term in _lyr_terms(titles, artists, 3):
+        try:
+            d = fetch_json("https://itunes.apple.com/search?term=" + quote(term) +
+                           "&media=music&entity=song&limit=10&country=us", timeout=8)
+        except Exception:
+            continue
+        for r in (d.get("results") or []):
+            name = r.get("trackName") or ""
+            art = r.get("artistName") or ""
+            url = r.get("trackViewUrl") or ""
+            if not name or not url or _lyr_junk(name):
+                continue
+            hit_t = any(_lyr_same(name, t) for t in titles)
+            hit_a = any(_lyr_same(art, a) for a in artists)
+            if not hit_t and not hit_a:
+                continue
+            score = (3 if hit_t else 0) + (2 if hit_a else 0) + _lyr_penalty(name)
+            if score > best_score:
+                best, best_score = r, score
+        if best_score >= 5:
+            break
+    return best
+
+
+def _lyr_deezer(titles: list[str], artists: list[str]):
+    best, best_score = None, 0
+    for term in _lyr_terms(titles, artists, 2):
+        try:
+            d = fetch_json("https://api.deezer.com/search?q=" + quote(term) + "&limit=10", timeout=8)
+        except Exception:
+            continue
+        for r in (d.get("data") or []):
+            name = r.get("title") or ""
+            art = (r.get("artist") or {}).get("name") or ""
+            url = r.get("link") or ""
+            if not name or not url or _lyr_junk(name):
+                continue
+            hit_t = any(_lyr_same(name, t) for t in titles)
+            hit_a = any(_lyr_same(art, a) for a in artists)
+            if not hit_t:
+                continue
+            score = 3 + (2 if hit_a else 0) + _lyr_penalty(name)
+            if score > best_score:
+                best, best_score = r, score
+        if best_score >= 5:
+            break
+    return best
+
+
+def _lyr_ytmusic(titles: list[str], artists: list[str]):
+    """YouTube Music 검색 — 실제로 그 곡이 있는지 확인하고 주소를 만든다."""
+    term = " ".join([titles[0]] + artists[:1]).strip()
+    if not term:
+        return None
+    client = {"clientName": "WEB_REMIX", "clientVersion": "1.20241201.01.00", "hl": "ko", "gl": "KR"}
+    payload = {"context": {"client": client}, "query": term}
+    url = YT_IT_URL.replace("www.youtube.com", "music.youtube.com") + "&key=" + YT_IT_KEY
+    try:
+        req = Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers={
+            "Content-Type": "application/json", "User-Agent": UA,
+            "Accept-Language": "ko-KR,ko;q=0.9,en;q=0.6",
+            "Origin": "https://music.youtube.com",
+            "X-YouTube-Client-Name": "67",
+            "X-YouTube-Client-Version": client["clientVersion"],
+        }, method="POST")
+        with urlopen(req, timeout=10) as res:
+            data = json.loads(res.read().decode("utf-8", "replace"))
+    except Exception:
+        return None
+    for r in _walk(data, "musicResponsiveListItemRenderer"):
+        vid = ""
+        for pl in _walk(r, "playlistItemData"):
+            vid = pl.get("videoId") or ""
+            break
+        if not vid:
+            continue
+        cols = []
+        for c in (r.get("flexColumns") or []):
+            runs = ((((c.get("musicResponsiveListItemFlexColumnRenderer") or {}).get("text") or {})
+                     .get("runs")) or [])
+            cols.append("".join(x.get("text", "") for x in runs))
+        name = cols[0] if cols else ""
+        who = cols[1] if len(cols) > 1 else ""
+        if not name or _lyr_junk(name):
+            continue
+        if not any(_lyr_same(name, t) for t in titles):
+            continue
+        if who and artists and not any(_lyr_same(who, a) or _lyr_norm(a) in _lyr_norm(who) for a in artists):
+            continue
+        return {"videoId": vid, "url": "https://music.youtube.com/watch?v=" + vid}
+    return None
+
+
+def _lyr_best_video(group: dict) -> dict | None:
+    """그 곡의 유튜브 영상 중 가장 '공식 음원'에 가까운 것"""
+    vids = group.get("videos") or []
+    if not vids:
+        return None
+
+    def score(v):
+        ch = (v.get("channel") or "").lower()
+        s = 0
+        if ch.endswith("- topic"):
+            s += 4
+        if any(a and a.lower() in ch for a in group["artists"] if len(a) > 1):
+            s += 3
+        if "official" in ch or "공식" in ch:
+            s += 1
+        if re.search(r"(1thek|hybe|smtown|jyp|yg|stone music|genie|kakao|워너|wanner)", ch):
+            s += 1
+        return s
+    return sorted(vids, key=lambda v: (-score(v), vids.index(v)))[0]
+
+
+def _lyr_pick(names: list[str], query: str) -> str:
+    """보여 줄 이름 — 넣은 가사와 같은 글자(한글/영문)를 먼저 고른다"""
+    if not names:
+        return ""
+    want_ko = _lyr_hangul(query)
+    for n in names:
+        if _lyr_hangul(n) == want_ko and n.strip():
+            return n.strip()
+    return names[0].strip()
+
+
+def _lyr_platforms(group: dict, query: str) -> dict:
+    titles = list(group["titles"])
+    artists = list(group["artists"])
+    rec = group.get("lrc") or {}
+    for extra in _lyr_variants(rec.get("trackName") or ""):
+        if not any(_lyr_same(extra, t) for t in titles):
+            titles.append(extra)
+    for extra in _lyr_variants(rec.get("artistName") or ""):
+        if not any(_lyr_same(extra, a) for a in artists):
+            artists.append(extra)
+    if not titles:
+        return {}
+    apple = _lyr_apple(titles, artists)
+    deezer = _lyr_deezer(titles, artists)
+    ytm = _lyr_ytmusic(titles, artists)
+    video = _lyr_best_video(group)
+
+    links: dict[str, str] = {}
+    if apple and apple.get("trackViewUrl"):
+        links["appleMusic"] = apple["trackViewUrl"]
+    if video and video.get("id"):
+        links["youtube"] = "https://www.youtube.com/watch?v=" + video["id"]
+    if ytm and ytm.get("url"):
+        links["youtubeMusic"] = ytm["url"]
+    if deezer and deezer.get("link"):
+        links["deezer"] = deezer["link"]
+
+    art = ""
+    if apple:
+        art = (apple.get("artworkUrl100") or "").replace("100x100bb", "600x600bb").replace("100x100", "600x600")
+    if not art and deezer:
+        art = ((deezer.get("album") or {}).get("cover_xl") or
+               (deezer.get("album") or {}).get("cover_big") or "")
+    if not art and video and video.get("id"):
+        art = "https://i.ytimg.com/vi/" + video["id"] + "/hqdefault.jpg"
+
+    album = ""
+    year = ""
+    if apple:
+        album = apple.get("collectionName") or ""
+        year = (apple.get("releaseDate") or "")[:4]
+    if not album and deezer:
+        album = ((deezer.get("album") or {}).get("title") or "")
+    if not album:
+        album = rec.get("albumName") or ""
+
+    title = _lyr_pick(titles, query)
+    artist = _lyr_pick(artists, query)
+    others = [t for t in titles
+              if t.strip() and t.strip() != title and _lyr_hangul(t) != _lyr_hangul(title)]
+
+    return {
+        "title": title,
+        "artist": artist,
+        "titles": [t for t in titles if t.strip()],
+        "artists": [a for a in artists if a.strip()],
+        "otherTitle": others[0] if others else "",
+        "album": album,
+        "year": year,
+        "art": art,
+        "links": links,
+        "lyricMatch": group.get("lyricScore", 0.0) >= 0.5,
+        "score": round(float(group.get("lyricScore") or 0.0), 2),
+    }
+
+
+def lyrics_search_sync(query: str, limit: int = 4) -> dict:
+    from concurrent.futures import ThreadPoolExecutor
+
+    videos = yt_search_sync(query, 12)
+    groups = _lyr_clusters(videos)
+    if not groups:
+        return {"ok": True, "q": query, "count": 0, "items": [],
+                "note": "가사로 곡을 찾지 못했어요. 다른 한 줄로 다시 시도해 보세요."}
+
+    groups = groups[:6]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        checked = list(pool.map(lambda g: _lyr_verify(g, query), groups))
+    for g, (sc, rec) in zip(groups, checked):
+        g["lyricScore"] = sc
+        g["lrc"] = rec
+
+    groups.sort(key=lambda g: (-round(float(g["lyricScore"]), 3), g["rank"]))
+    verified = [g for g in groups if g["lyricScore"] >= 0.5]
+    picked = (verified or [g for g in groups if g["artists"]])[:limit]
+    if not picked:
+        picked = groups[:limit]
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        items = list(pool.map(lambda g: _lyr_platforms(g, query), picked))
+
+    items = [i for i in items if i and i.get("links")]
+    # 'Happy - Pharrell Williams' 가 'Pharrell Williams - Happy' 로 한 번 더 들어온 경우
+    clean: list[dict] = []
+    for it in items:
+        if any(_lyr_same(it["title"], o["artist"]) and _lyr_same(it["artist"], o["title"])
+               for o in clean):
+            continue                      # 이미 담은 곡이 뒤집혀 한 번 더 나온 것
+        clean.append(it)
+    items = clean
+    note = ""
+    if items and not any(i["lyricMatch"] for i in items):
+        note = "가사 DB에 없는 곡이라 제목·가수로 찾은 후보예요. 맞는지 한 번 봐 주세요."
+    return {"ok": True, "q": query, "count": len(items), "items": items, "note": note}
+
+
+@app.get("/lyrics/search")
+async def lyrics_search(q: str = Query(""), limit: int = Query(4, ge=1, le=8)):
+    word = _need_q(q)
+    key = "lyr:" + _lyr_norm(word) + ":" + str(limit)
+    hit = LYR_CACHE.get(key)
+    if hit and time.time() - hit[0] <= LYR_TTL:
+        return hit[1]
+    try:
+        data = await asyncio.to_thread(lyrics_search_sync, word, limit)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502,
+                            detail=f"가사로 곡을 찾지 못했어요: {str(exc)[:120]}") from exc
+    if len(LYR_CACHE) > 200:
+        for k in list(LYR_CACHE)[:100]:
+            LYR_CACHE.pop(k, None)
+    LYR_CACHE[key] = (time.time(), data)
+    return data
 
 
 # =========================================================
