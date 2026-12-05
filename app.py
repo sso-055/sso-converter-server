@@ -24,6 +24,9 @@ SSO'S HUB — 무료 문서 변환 서버
     Apple Music(iTunes) · YouTube · YouTube Music · Deezer 에 있는 곳만 links 에 넣는다.
   · v1.4.1: 정확히 맞는 곡이 없고 한글로 적혀 있으면(예: "비커즈 아임 해피 클랩 어롱")
     한글 발음 사전으로 영어 가사로 되살려 다시 찾고 guess: true 로 1~3곡을 추측해 준다.
+  · v1.4.2: 1순위를 '가사 본문 검색'(멜론 가사 검색)으로 바꿨다 — 유튜브는 제목만 보므로
+    가사로 찾을 때는 쓰지 않는다(공식 영상 주소 확인용으로만). 가사가 딱 맞지 않으면
+    가사 일부가 겹치는 후보나 '가사·공식 음원' 영상을 guess: true 로 1~3곡 추측해 준다.
 
 변환 방식
   · DOCX · PPTX · XLSX · ODT · RTF · TXT → LibreOffice(soffice) → PDF  (배치 그대로)
@@ -62,7 +65,7 @@ from pydantic import BaseModel
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.4.2"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/125.0 Safari/537.36")
 MAX_MB = int(os.getenv("MAX_MB", "40"))
@@ -732,7 +735,7 @@ async def twitch_search(q: str = Query(""), limit: int = Query(8, ge=1, le=20)):
 
 
 # =========================================================
-# 가사로 노래 찾기 — GET /lyrics/search  (v1.4.1)
+# 가사로 노래 찾기 — GET /lyrics/search  (v1.4.2)
 # ---------------------------------------------------------
 # 가사 한 줄(한국어·영어)만 넣으면 곡을 찾아 준다.
 #   1) 유튜브에서 그 가사를 검색해 '가수 - 곡' 후보를 만들고 같은 곡은 묶는다
@@ -760,6 +763,13 @@ _LYR_JUNK_RE = re.compile(
     r"노래방|금영|리메이크|리액션|강좌|플레이리스트|모음|1시간|sped\s*up|8d\s*audio",
     re.I,
 )
+# 노래가 아니라 여행 브이로그 · 다큐 · 광고 같은 영상 — 유튜브 보조 검색에서만 걸러 낸다
+_LYR_OFFTOPIC_RE = re.compile(
+    r"브이로그|vlog|제주\s*여행|여행\s*(코스|일기|브이로그|영상)|travel\s*vlog|풍경|드론|"
+    r"다큐|documentary|예능|뉴스|\bnews\b|광고|홍보|언박싱|unboxing|리뷰|\breview\b|먹방|레시피|"
+    r"강연|인터뷰|interview|공포라디오|괴담|라디오\s*사연|\basmr\b|힐링\s*영상|walking\s*tour",
+    re.I,
+)
 
 
 def _lyr_norm(s: str) -> str:
@@ -778,6 +788,10 @@ def _lyr_hangul(s: str) -> bool:
 
 def _lyr_junk(name: str) -> bool:
     return bool(_LYR_JUNK_RE.search(str(name or "")))
+
+
+def _lyr_offtopic(name: str) -> bool:
+    return bool(_LYR_OFFTOPIC_RE.search(str(name or "")))
 
 
 def _lyr_noise_text(s: str) -> bool:
@@ -875,7 +889,7 @@ def _lyr_clusters(videos: list[dict]) -> list[dict]:
     groups: list[dict] = []
     for i, v in enumerate(videos):
         raw = v.get("title") or ""
-        if not raw or _lyr_junk(raw):
+        if not raw or _lyr_junk(raw) or _lyr_offtopic(raw):
             continue
         a_raw, t_raw = _lyr_split(raw)
         titles = _lyr_variants(t_raw)
@@ -976,27 +990,31 @@ def _lyr_terms(titles: list[str], artists: list[str], maxn: int = 3) -> list[str
 
 
 def _lyr_apple(titles: list[str], artists: list[str]):
-    """iTunes(무료)에서 진짜 음원을 찾는다 — Apple Music 주소·앨범 아트까지"""
+    """iTunes(무료)에서 진짜 음원을 찾는다 — Apple Music 주소·앨범 아트까지.
+    한국 곡은 미국 스토어에 없을 수 있어 kr 스토어도 한 번 더 본다."""
     best, best_score = None, 0
-    for term in _lyr_terms(titles, artists, 3):
-        try:
-            d = fetch_json("https://itunes.apple.com/search?term=" + quote(term) +
-                           "&media=music&entity=song&limit=10&country=us", timeout=8)
-        except Exception:
-            continue
-        for r in (d.get("results") or []):
-            name = r.get("trackName") or ""
-            art = r.get("artistName") or ""
-            url = r.get("trackViewUrl") or ""
-            if not name or not url or _lyr_junk(name):
+    for country in ("us", "kr"):
+        for term in _lyr_terms(titles, artists, 3):
+            try:
+                d = fetch_json("https://itunes.apple.com/search?term=" + quote(term) +
+                               "&media=music&entity=song&limit=10&country=" + country, timeout=8)
+            except Exception:
                 continue
-            hit_t = any(_lyr_same(name, t) for t in titles)
-            hit_a = any(_lyr_same(art, a) for a in artists)
-            if not hit_t and not hit_a:
-                continue
-            score = (3 if hit_t else 0) + (2 if hit_a else 0) + _lyr_penalty(name)
-            if score > best_score:
-                best, best_score = r, score
+            for r in (d.get("results") or []):
+                name = r.get("trackName") or ""
+                art = r.get("artistName") or ""
+                url = r.get("trackViewUrl") or ""
+                if not name or not url or _lyr_junk(name):
+                    continue
+                hit_t = any(_lyr_same(name, t) for t in titles)
+                hit_a = any(_lyr_same(art, a) for a in artists)
+                if not hit_t and not hit_a:
+                    continue
+                score = (3 if hit_t else 0) + (2 if hit_a else 0) + _lyr_penalty(name)
+                if score > best_score:
+                    best, best_score = r, score
+            if best_score >= 5:
+                break
         if best_score >= 5:
             break
     return best
@@ -1125,6 +1143,8 @@ def _lyr_platforms(group: dict, query: str) -> dict:
         links["appleMusic"] = apple["trackViewUrl"]
     if video and video.get("id"):
         links["youtube"] = "https://www.youtube.com/watch?v=" + video["id"]
+    elif ytm and ytm.get("videoId"):
+        links["youtube"] = "https://www.youtube.com/watch?v=" + ytm["videoId"]
     if ytm and ytm.get("url"):
         links["youtubeMusic"] = ytm["url"]
     if deezer and deezer.get("link"):
@@ -1839,6 +1859,224 @@ def _lyr_guess_items(query: str, limit: int = 3) -> list[dict]:
     return out
 
 
+# ── 가사 본문 검색 (v1.4.2 · 유튜브 제목 검색 대신) ─────────────────
+#  유튜브 검색은 '영상 제목'만 보므로 가사 본문에 있는 곡을 찾지 못한다
+#  (예: "푸른빛을따라" → 여행 브이로그·동명 영상). 그래서 1순위를
+#  멜론의 '가사 검색'(가사 본문을 실제로 훑는 검색)으로 바꾼다.
+#  유튜브는 이미 찾은 곡의 '공식 영상 주소'를 확인하는 용도로만 쓴다.
+MELON_LYRIC_URL = "https://www.melon.com/search/lyric/index.htm?q="
+
+
+def _lyr_melon_rows(query: str, limit: int = 8) -> list[dict]:
+    """멜론 가사 검색 — 가사 본문에 그 말이 들어간 곡을 찾는다."""
+    q = str(query or "").strip()
+    if not q:
+        return []
+    try:
+        page = fetch_text(MELON_LYRIC_URL + quote(q), timeout=10,
+                          headers={"Referer": "https://www.melon.com/"})
+    except Exception:
+        return []
+    rows: list[dict] = []
+    for m in re.finditer(r'<dl class="cntt_lyric">(.*?)</dl>', page, re.S):
+        blk = m.group(1)
+        t = re.search(r'class="odd_span">(.*?)</span>', blk, re.S)
+        a = re.search(r'class="atist">\s*<a[^>]*>(.*?)</a>', blk, re.S)
+        snip = re.search(r'<dd class="lyric">\s*<a[^>]*title="(.*?)- 페이지 이동"', blk, re.S)
+        title = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", t.group(1)))).strip() if t else ""
+        artist = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", a.group(1)))).strip() if a else ""
+        snippet = html.unescape(snip.group(1)) if snip else ""
+        if not title or _lyr_junk(title):
+            continue
+        rows.append({"title": title, "artist": artist, "snippet": snippet})
+        if len(rows) >= limit:
+            break
+    return rows
+
+
+def _lyr_rows_groups(rows: list[dict]) -> list[dict]:
+    groups: list[dict] = []
+    for i, r in enumerate(rows):
+        titles = _lyr_variants(r["title"]) or [r["title"]]
+        artists = _lyr_variants(r["artist"]) if r.get("artist") else []
+        groups.append({"rank": i, "titles": titles, "artists": artists,
+                       "videos": [], "snippet": r.get("snippet") or ""})
+    return groups
+
+
+def _lyr_score_rows(groups: list[dict], query: str) -> list[dict]:
+    """멜론이 찾은 곡을 LRCLIB 가사 + 멜론이 보여 준 가사 조각으로 확인한다."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not groups:
+        return groups
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        checked = list(pool.map(lambda g: _lyr_verify(g, query), groups))
+    qn = _lyr_norm(query)
+    for g, (sc, rec) in zip(groups, checked):
+        sn = _lyr_norm(g.get("snippet") or "")
+        if any(_lyr_norm(t) == qn for t in g["titles"]):
+            sc = max(sc, 0.95)             # 곡 이름이 그대로 맞음
+        elif qn and len(qn) >= 4 and qn in sn:
+            sc = max(sc, 0.9)              # 멜론이 보여 준 가사 조각 안에 그대로 있음
+        g["lyricScore"] = sc
+        g["lrc"] = rec
+    return groups
+
+
+def _lyr_clean_items(items: list[dict]) -> list[dict]:
+    """제목·가수가 뒤집혀 한 번 더 들어온 것, 링크 없는 것을 뺀다."""
+    out: list[dict] = []
+    for it in items:
+        if not it or not it.get("links"):
+            continue
+        if any(_lyr_same(it["title"], o["artist"]) and _lyr_same(it["artist"], o["title"])
+               for o in out):
+            continue
+        if any(_lyr_same(it["title"], o["title"]) for o in out):
+            continue                       # 같은 제목의 다른 버전·커버는 첫 곡만
+        out.append(it)
+    return out
+
+
+def _lyr_guess_reply_from_items(query: str, items: list[dict], how: str = "") -> dict | None:
+    """이미 만든 카드에 '추측' 표시를 붙여 응답으로."""
+    out: list[dict] = []
+    for it in items:
+        if not it or not it.get("links"):
+            continue
+        if any(_lyr_same(it["title"], o["artist"]) and _lyr_same(it["artist"], o["title"])
+               for o in out):
+            continue
+        sc = float(it.get("score") or 0.0)
+        it["guess"] = True
+        it["matchNote"] = "확실하진 않지만 이 노래로 추측돼요"
+        it["guessHow"] = ("가사가 " + str(int(round(sc * 100))) + "% 겹쳐요") if sc >= 0.2 \
+            else (how or "가사·공식 음원 영상으로 찾았어요")
+        out.append(it)
+    if not out:
+        return None
+    return {"ok": True, "q": query, "count": len(out), "items": out, "guess": True,
+            "note": "가사가 딱 맞는 곡을 찾지 못해서 유력한 후보를 골랐어요. "
+                    "확실하진 않지만 이 노래로 추측돼요."}
+
+
+def _lyr_youtube_guess_response(query: str, limit: int) -> dict | None:
+    """마지막 수단 — 유튜브에서 '가사·공식 음원' 영상만 골라 추측한다."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    groups: list[dict] = []
+    seen: set[str] = set()
+    suffix = " 가사" if _lyr_hangul(query) else " lyrics"
+    for term in (query, query + suffix):
+        try:
+            vids = yt_search_sync(term, 12)
+        except Exception:
+            continue
+        for g in _lyr_clusters(vids)[:6]:
+            key = _lyr_base(g["titles"][0])
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            groups.append(g)
+        if len(groups) >= 8:
+            break
+    if not groups:
+        return None
+    groups = _lyr_check_groups(groups[:8], query)
+    try:
+        items = _lyr_partial_guess(query, groups, min(3, max(1, limit)))
+    except Exception:
+        return None
+    if not items:
+        return None
+    return {"ok": True, "q": query, "count": len(items), "items": items, "guess": True,
+            "note": "정확히 맞는 가사를 찾지 못해서 유력한 후보를 골랐어요. "
+                    "확실하진 않지만 이 노래로 추측돼요."}
+
+
+def _lyr_check_groups(groups: list[dict], query: str) -> list[dict]:
+    """묶음마다 LRCLIB 가사와 대조해 lyricScore·lrc 를 채운다."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not groups:
+        return groups
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        checked = list(pool.map(lambda g: _lyr_verify(g, query), groups))
+    for g, (sc, rec) in zip(groups, checked):
+        g["lyricScore"] = sc
+        g["lrc"] = rec
+    return groups
+
+
+def _lyr_video_signal(group: dict) -> int:
+    """그 곡의 영상이 '가사·공식 음원·뮤직비디오' 쪽이면 높은 점수 (0~3)"""
+    best = 0
+    for v in group.get("videos") or []:
+        t = (v.get("title") or "").lower()
+        ch = (v.get("channel") or "").lower()
+        if ch.endswith("- topic"):
+            best = max(best, 3)
+        if any(k in t for k in ("가사", "lyrics", "자막", "lyric")):
+            best = max(best, 3)
+        if any(k in t for k in ("official", "공식", "뮤직비디오", "music video", "m/v", " mv")):
+            best = max(best, 2)
+        if any(k in t for k in ("audio", "음원")):
+            best = max(best, 1)
+    return best
+
+
+def _lyr_partial_guess(query: str, groups: list[dict], limit: int = 3) -> list[dict]:
+    """정확 일치가 없을 때 — 가사 일부가 겹치거나 '가사·공식 음원' 영상인 유력 후보를 추측한다."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    ranked: list[tuple[float, float, int, dict]] = []
+    for g in groups or []:
+        if not g.get("titles"):
+            continue
+        sc = float(g.get("lyricScore") or 0.0)
+        sig = _lyr_video_signal(g)
+        if sc < 0.2:                       # 가사가 조금도 안 겹치면 후보로 쓰지 않는다
+            continue
+        ranked.append((round(sc * 10 + sig, 3), sc, sig, g))
+    if not ranked:
+        return []
+    ranked.sort(key=lambda r: (-r[0], r[3].get("rank", 99)))
+    picked = ranked[:max(1, min(3, limit))]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        items = list(pool.map(lambda r: _lyr_platforms(r[3], query), picked))
+    out: list[dict] = []
+    for (total, sc, sig, g), it in zip(picked, items):
+        if not it or not it.get("links"):
+            continue
+        if any(_lyr_same(it["title"], o["artist"]) and _lyr_same(it["artist"], o["title"])
+               for o in out):
+            continue
+        it["guess"] = True
+        it["matchNote"] = "확실하진 않지만 이 노래로 추측돼요"
+        it["score"] = round(sc, 2)
+        if sc >= 0.2:
+            it["guessHow"] = "가사가 " + str(int(round(sc * 100))) + "% 겹쳐요"
+        else:
+            it["guessHow"] = "가사·공식 음원 영상으로 찾았어요"
+        out.append(it)
+    return out
+
+
+def _lyr_general_response(query: str, groups: list[dict], limit: int) -> dict | None:
+    """부분 일치·유력 후보 추측 결과를 응답 모양으로. 추측이 없으면 None."""
+    try:
+        items = _lyr_partial_guess(query, groups, min(3, max(1, limit)))
+    except Exception:
+        return None
+    if not items:
+        return None
+    note = ("정확히 맞는 가사를 찾지 못해서 유력한 후보를 골랐어요. "
+            "확실하진 않지만 이 노래로 추측돼요.")
+    return {"ok": True, "q": query, "count": len(items), "items": items,
+            "guess": True, "note": note}
+
+
 def _lyr_guess_response(query: str, limit: int) -> dict | None:
     """한글 발음 추측 결과를 응답 모양으로. 추측이 없으면 None."""
     try:
@@ -1856,52 +2094,37 @@ def _lyr_guess_response(query: str, limit: int) -> dict | None:
 
 
 def lyrics_search_sync(query: str, limit: int = 4) -> dict:
+    """가사 → 곡. 1순위는 '가사 본문'을 실제로 검색하는 곳(멜론 가사 검색),
+    유튜브는 (a) 한글 발음 추측 (b) 마지막 수단일 때만 쓴다."""
     from concurrent.futures import ThreadPoolExecutor
 
-    videos = yt_search_sync(query, 12)
-    groups = _lyr_clusters(videos)
-    if not groups:
-        # v1.4.1: 한글로 적은 영어 발음이면 영어로 되살려 추측해 본다
-        guess = _lyr_guess_response(query, limit) if _lyr_hangul(query) else None
-        if guess:
-            return guess
-        return {"ok": True, "q": query, "count": 0, "items": [],
-                "note": "가사로 곡을 찾지 못했어요. 다른 한 줄로 다시 시도해 보세요."}
+    rows = _lyr_melon_rows(query, 8)
+    groups = _lyr_score_rows(_lyr_rows_groups(rows), query) if rows else []
+    if groups:
+        groups.sort(key=lambda g: (-round(float(g["lyricScore"]), 3), g["rank"]))
+    exact = [g for g in groups if float(g.get("lyricScore") or 0.0) >= 0.6]
 
-    groups = groups[:6]
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        checked = list(pool.map(lambda g: _lyr_verify(g, query), groups))
-    for g, (sc, rec) in zip(groups, checked):
-        g["lyricScore"] = sc
-        g["lrc"] = rec
+    if exact:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            items = list(pool.map(lambda g: _lyr_platforms(g, query), exact[:limit]))
+        items = _lyr_clean_items(items)
+        if items:
+            return {"ok": True, "q": query, "count": len(items), "items": items, "note": ""}
 
-    groups.sort(key=lambda g: (-round(float(g["lyricScore"]), 3), g["rank"]))
-    verified = [g for g in groups if g["lyricScore"] >= 0.5]
-    picked = (verified or [g for g in groups if g["artists"]])[:limit]
-    if not picked:
-        picked = groups[:limit]
-
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        items = list(pool.map(lambda g: _lyr_platforms(g, query), picked))
-
-    items = [i for i in items if i and i.get("links")]
-    # 'Happy - Pharrell Williams' 가 'Pharrell Williams - Happy' 로 한 번 더 들어온 경우
-    clean: list[dict] = []
-    for it in items:
-        if any(_lyr_same(it["title"], o["artist"]) and _lyr_same(it["artist"], o["title"])
-               for o in clean):
-            continue                      # 이미 담은 곡이 뒤집혀 한 번 더 나온 것
-        clean.append(it)
-    items = clean
-    note = ""
-    if items and not any(i["lyricMatch"] for i in items):
-        note = "가사 DB에 없는 곡이라 제목·가수로 찾은 후보예요. 맞는지 한 번 봐 주세요."
-    # v1.4.1: 정확히 맞는 곡이 하나도 없고 한글로 적혀 있으면 발음 추측을 먼저 보여 준다
-    if not any(i["lyricMatch"] for i in items) and _lyr_hangul(query):
-        guess = _lyr_guess_response(query, limit)
-        if guess:
-            return guess
-    return {"ok": True, "q": query, "count": len(items), "items": items, "note": note}
+    # 가사가 딱 맞는 곡이 없을 때만 추측 (확실하진 않다고 화면에 표시된다)
+    guess = _lyr_guess_response(query, limit) if _lyr_hangul(query) else None
+    if not guess and groups:
+        picked = [g for g in groups if float(g.get("lyricScore") or 0.0) >= 0.2][:limit]
+        if picked:
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                items = list(pool.map(lambda g: _lyr_platforms(g, query), picked))
+            guess = _lyr_guess_reply_from_items(query, items)
+    if not guess:
+        guess = _lyr_youtube_guess_response(query, limit)
+    if guess:
+        return guess
+    return {"ok": True, "q": query, "count": 0, "items": [],
+            "note": "가사로 곡을 찾지 못했어요. 다른 한 줄로 다시 시도해 보세요."}
 
 
 @app.get("/lyrics/search")
